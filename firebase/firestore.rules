@@ -1,0 +1,68 @@
+rules_version = '2';
+
+// ChatMate Firestore Security Rules
+// Replace YOUR_FIRST_USER_FIREBASE_UID and YOUR_SECOND_USER_FIREBASE_UID
+// before deploying with: firebase deploy --only firestore:rules
+// Do NOT commit real user IDs to a public repository.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAllowedUser() {
+      return request.auth != null && (
+        request.auth.uid == 'YOUR_FIRST_USER_FIREBASE_UID' ||
+        request.auth.uid == 'YOUR_SECOND_USER_FIREBASE_UID'
+      );
+    }
+
+    function isOwner(uid) {
+      return isAllowedUser() && request.auth.uid == uid;
+    }
+
+    function isPartner(senderUid, recipientUid) {
+      return isAllowedUser() &&
+        senderUid != recipientUid &&
+        (senderUid == 'YOUR_FIRST_USER_FIREBASE_UID' || senderUid == 'YOUR_SECOND_USER_FIREBASE_UID') &&
+        (recipientUid == 'YOUR_FIRST_USER_FIREBASE_UID' || recipientUid == 'YOUR_SECOND_USER_FIREBASE_UID');
+    }
+
+    // User profile: public keyset, online/lastSeen, typing, and FCM token
+    match /users/{uid} {
+      allow read: if isAllowedUser();
+      allow create, update: if isOwner(uid);
+      allow delete: if false;
+    }
+
+    // Temporary encrypted message relay (deleted by receiver immediately after saving locally)
+    match /relay/{messageId} {
+      allow read: if isAllowedUser() &&
+        (resource.data.recipientUid == request.auth.uid || resource.data.senderUid == request.auth.uid);
+      allow create: if isAllowedUser() &&
+        request.resource.data.senderUid == request.auth.uid &&
+        isPartner(request.resource.data.senderUid, request.resource.data.recipientUid) &&
+        request.resource.data.ciphertext is string &&
+        request.resource.data.ciphertext.size() < 200000;
+      allow update: if false;
+      allow delete: if isAllowedUser() &&
+        (resource.data.recipientUid == request.auth.uid || resource.data.senderUid == request.auth.uid);
+    }
+
+    // Temporary delivery / seen / delete events (deleted by receiver immediately after applying)
+    match /events/{eventId} {
+      allow read: if isAllowedUser() &&
+        (resource.data.recipientUid == request.auth.uid || resource.data.senderUid == request.auth.uid);
+      allow create: if isAllowedUser() &&
+        request.resource.data.senderUid == request.auth.uid &&
+        isPartner(request.resource.data.senderUid, request.resource.data.recipientUid) &&
+        request.resource.data.eventType in ['DELIVERED', 'SEEN', 'DELETE'];
+      allow update: if false;
+      allow delete: if isAllowedUser() &&
+        (resource.data.recipientUid == request.auth.uid || resource.data.senderUid == request.auth.uid);
+    }
+
+    // Deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Temporary decrypted cache and camera captures (cleared when app locks) -->
+    <cache-path name="camera_captures" path="camera/" />
+    <cache-path name="decrypted_temp" path="decrypted/" />
+</paths>

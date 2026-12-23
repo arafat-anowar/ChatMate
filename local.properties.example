@@ -1,0 +1,20 @@
+# Copy this file to local.properties (which is gitignored — NEVER commit it!)
+# Replace every YOUR_* placeholder with your real local values.
+
+sdk.dir=C\:\\Users\\YOUR_WINDOWS_USER\\AppData\\Local\\Android\\Sdk
+
+# Supabase project settings (from Supabase Dashboard -> Project Settings -> API)
+SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_OR_PUBLISHABLE_KEY
+SUPABASE_MEDIA_BUCKET=chatmate-media
+SUPABASE_PUSH_FUNCTION_URL=https://YOUR_PROJECT_REF.supabase.co/functions/v1/send-push
+
+# The ONLY two allowed Firebase Auth UIDs (from Firebase Console -> Authentication -> Users)
+ALLOWED_UID_A=YOUR_FIRST_USER_FIREBASE_UID
+ALLOWED_UID_B=YOUR_SECOND_USER_FIREBASE_UID
+
+# Optional: Release APK signing (keep keystore OUTSIDE the repo!)
+# KEYSTORE_FILE=C\:\\Users\\YOUR_WINDOWS_USER\\keys\\chatmate-release.jks
+# KEYSTORE_PASSWORD=YOUR_KEYSTORE_PASSWORD
+# KEY_ALIAS=chatmate
+# KEY_PASSWORD=YOUR_KEY_PASSWORD

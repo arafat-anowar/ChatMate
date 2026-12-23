@@ -1,0 +1,61 @@
+package com.veylco.chatmate
+
+import android.app.Application
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import com.veylco.chatmate.data.ChatRepository
+import com.veylco.chatmate.data.local.ChatMateDatabase
+import com.veylco.chatmate.security.AppLockManager
+import com.veylco.chatmate.security.CryptoManager
+import com.veylco.chatmate.security.EncryptedMediaStore
+import com.veylco.chatmate.service.NotificationHelper
+import com.veylco.chatmate.service.PendingMessageWorker
+
+class ChatMateApp : Application(), DefaultLifecycleObserver {
+
+    lateinit var cryptoManager: CryptoManager
+        private set
+    lateinit var mediaStore: EncryptedMediaStore
+        private set
+    lateinit var database: ChatMateDatabase
+        private set
+    lateinit var lockManager: AppLockManager
+        private set
+    lateinit var repository: ChatRepository
+        private set
+
+    override fun onCreate() {
+        super<Application>.onCreate()
+        cryptoManager = CryptoManager(this)
+        mediaStore = EncryptedMediaStore(this, cryptoManager)
+        database = ChatMateDatabase.getInstance(this, cryptoManager)
+        lockManager = AppLockManager(mediaStore)
+        repository = ChatRepository(
+            context = this,
+            messageDao = database.messageDao(),
+            cryptoManager = cryptoManager,
+            mediaStore = mediaStore
+        )
+
+        NotificationHelper.ensureChannel(this)
+        PendingMessageWorker.schedule(this)
+        ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+    }
+
+    override fun onStop(owner: LifecycleOwner) {
+        // Lock the app and clear decrypted memory/cache when returning to background
+        // (unless the app itself launched the camera, picker, or permission dialog).
+        lockManager.onAppBackgrounded(isLoggedIn = repository.isLoggedIn())
+        if (repository.isLoggedIn()) {
+            repository.setPresence(online = false, typing = false)
+        }
+    }
+
+    override fun onStart(owner: LifecycleOwner) {
+        repository.refreshNetworkState()
+        if (repository.isLoggedIn()) {
+            repository.setPresence(online = true, typing = false)
+        }
+    }
+}

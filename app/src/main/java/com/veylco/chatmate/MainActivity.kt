@@ -1,0 +1,263 @@
+package com.veylco.chatmate
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.net.toUri
+import androidx.fragment.app.FragmentActivity
+import androidx.paging.compose.collectAsLazyPagingItems
+import com.veylco.chatmate.config.AppConfig
+import com.veylco.chatmate.security.BiometricAuthHelper
+import com.veylco.chatmate.service.NotificationHelper
+import com.veylco.chatmate.ui.MainViewModel
+import com.veylco.chatmate.ui.screens.ChatScreen
+import com.veylco.chatmate.ui.screens.LockScreen
+import com.veylco.chatmate.ui.screens.LoginScreen
+import com.veylco.chatmate.ui.theme.ChatMateTheme
+
+class MainActivity : FragmentActivity() {
+
+    private val app: ChatMateApp
+        get() = application as ChatMateApp
+
+    private val viewModel: MainViewModel by viewModels {
+        MainViewModel.Factory(applicationContext, app.repository, app.lockManager)
+    }
+
+    private var lockErrorMessage by mutableStateOf<String?>(null)
+    private var pendingCameraUri: Uri? = null
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            app.lockManager.clearExternalFlowFlag()
+        }
+
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            app.lockManager.clearExternalFlowFlag()
+            if (granted) launchCameraInternal()
+            else viewModel.showError("Camera permission is required to take photos.")
+        }
+
+    private val micPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            app.lockManager.clearExternalFlowFlag()
+            if (granted) viewModel.startVoiceRecording()
+            else viewModel.showError("Microphone permission is required for voice messages.")
+        }
+
+    private val takePictureLauncher =
+        registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+            app.lockManager.clearExternalFlowFlag()
+            val uri = pendingCameraUri
+            pendingCameraUri = null
+            if (saved && uri != null) {
+                viewModel.sendImageUri(uri)
+            }
+        }
+
+    private val pickMediaLauncher =
+        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            app.lockManager.clearExternalFlowFlag()
+            if (uri == null) return@registerForActivityResult
+            val mime = contentResolver.getType(uri).orEmpty()
+            if (mime.startsWith("video/")) {
+                viewModel.sendVideoUri(uri)
+            } else {
+                viewModel.sendImageUri(uri)
+            }
+        }
+
+    private val pickDocumentLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            app.lockManager.clearExternalFlowFlag()
+            if (uri != null) {
+                viewModel.sendFileUri(uri)
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Block screenshots, screen recordings, and recent-apps preview thumbnails.
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
+        enableEdgeToEdge()
+
+        if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REQUIRE_LOCK, false) == true) {
+            app.lockManager.lock()
+        }
+
+        requestNotificationPermissionIfNeeded()
+
+        setContent {
+            ChatMateTheme {
+                val uid by viewModel.currentUid.collectAsState()
+                val isLocked by viewModel.isLocked.collectAsState()
+                val loginState by viewModel.loginState.collectAsState()
+                val chatState by viewModel.chatState.collectAsState()
+                val partnerPresence by viewModel.partnerPresence.collectAsState()
+                val isOnline by viewModel.isOnline.collectAsState()
+                val pagedMessages = viewModel.pagedMessages.collectAsLazyPagingItems()
+
+                when {
+                    uid.isNullOrBlank() -> {
+                        LoginScreen(
+                            uiState = loginState,
+                            isFirebaseConfigured = app.repository.isFirebaseInitialized,
+                            onLoginClick = { email, password ->
+                                viewModel.signIn(email, password)
+                            }
+                        )
+                    }
+
+                    isLocked -> {
+                        LockScreen(
+                            errorMessage = lockErrorMessage,
+                            onRequestUnlock = { triggerBiometricUnlock() }
+                        )
+                    }
+
+                    else -> {
+                        ChatScreen(
+                            messages = pagedMessages,
+                            uiState = chatState,
+                            partnerPresence = partnerPresence,
+                            isOnline = isOnline,
+                            onDraftChanged = viewModel::onDraftChanged,
+                            onSendText = viewModel::sendText,
+                            onCameraClick = ::onCameraRequested,
+                            onGalleryClick = ::onGalleryRequested,
+                            onAttachClick = ::onAttachRequested,
+                            onStartRecording = ::onVoiceRecordRequested,
+                            onStopAndSendRecording = viewModel::stopAndSendVoiceRecording,
+                            onCancelRecording = viewModel::cancelVoiceRecording,
+                            onInstagramClick = ::openInstagramInCustomTab,
+                            onSafetyCodeClick = viewModel::showSafetyCode,
+                            onDismissSafetyCode = viewModel::dismissSafetyCode,
+                            onSignOutClick = viewModel::signOut,
+                            onMessageMediaClick = viewModel::openMediaViewer,
+                            onDismissMediaViewer = viewModel::closeMediaViewer,
+                            onDecryptVoiceFile = viewModel::decryptVoiceFile,
+                            onRetryMessage = viewModel::retryMessage,
+                            onDeleteForBoth = viewModel::deleteMessageForBoth,
+                            onDismissBannerError = viewModel::clearBannerError,
+                            onChatVisible = viewModel::markSeenNow
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(NotificationHelper.EXTRA_REQUIRE_LOCK, false)) {
+            app.lockManager.lock()
+        }
+    }
+
+    private fun triggerBiometricUnlock() {
+        if (!BiometricAuthHelper.canAuthenticate(this)) {
+            lockErrorMessage = "Set up a fingerprint or screen lock PIN on this device to unlock ChatMate."
+            return
+        }
+        lockErrorMessage = null
+        BiometricAuthHelper.showPrompt(
+            activity = this,
+            title = getString(R.string.lock_prompt_title),
+            subtitle = getString(R.string.lock_prompt_subtitle),
+            onSuccess = {
+                lockErrorMessage = null
+                viewModel.onUnlocked()
+            },
+            onError = { msg ->
+                lockErrorMessage = msg
+            }
+        )
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                app.lockManager.markLaunchingExternalFlow()
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun onCameraRequested() {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            launchCameraInternal()
+        } else {
+            app.lockManager.markLaunchingExternalFlow()
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchCameraInternal() {
+        val file = app.mediaStore.createTempCameraFile("photo", "jpg")
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        pendingCameraUri = uri
+        app.lockManager.markLaunchingExternalFlow()
+        takePictureLauncher.launch(uri)
+    }
+
+    private fun onGalleryRequested() {
+        app.lockManager.markLaunchingExternalFlow()
+        pickMediaLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+        )
+    }
+
+    private fun onAttachRequested() {
+        app.lockManager.markLaunchingExternalFlow()
+        pickDocumentLauncher.launch(arrayOf("*/*"))
+    }
+
+    private fun onVoiceRecordRequested() {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            viewModel.startVoiceRecording()
+        } else {
+            app.lockManager.markLaunchingExternalFlow()
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun openInstagramInCustomTab() {
+        val customTabsIntent = CustomTabsIntent.Builder()
+            .setShowTitle(true)
+            .build()
+        customTabsIntent.launchUrl(this, AppConfig.INSTAGRAM_URL.toUri())
+    }
+}

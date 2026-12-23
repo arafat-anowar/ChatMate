@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ChatMate</string>
+    <string name="partner_default_name">My love</string>
+    <string name="active_now">Active now</string>
+    <string name="offline_status">Offline</string>
+    <string name="typing_status">Typing…</string>
+
+    <string name="login_email_hint">Email</string>
+    <string name="login_password_hint">Password</string>
+    <string name="login_button">Log in</string>
+
+    <string name="lock_title">ChatMate is locked</string>
+    <string name="lock_hint">Touch the sensor to open</string>
+    <string name="lock_prompt_title">Unlock ChatMate</string>
+    <string name="lock_prompt_subtitle">Verify your identity to view messages</string>
+
+    <string name="notification_channel_name">Messages</string>
+    <string name="notification_channel_description">Contentless message alerts</string>
+    <string name="notification_title">ChatMate</string>
+    <string name="notification_body">New message</string>
+
+    <string name="message_placeholder">Message...</string>
+    <string name="instagram_label">Instagram</string>
+    <string name="safety_code_title">Safety code</string>
+    <string name="empty_chat_title">No messages yet</string>
+    <string name="empty_chat_subtitle">Messages are end-to-end encrypted on both phones.</string>
+    <string name="deleted_message">Message deleted</string>
+    <string name="config_missing_banner">Backend config missing — add google-services.json and local.properties values.</string>
+</resources>
