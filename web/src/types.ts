@@ -9,6 +9,14 @@ export type MessageStatus =
   | 'FAILED'
   | 'DELETED';
 
+export interface ReplyReference {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  preview: string;
+  type: MessageType;
+}
+
 export interface StoredMessage {
   id: string;
   senderUid: string;
@@ -24,6 +32,9 @@ export interface StoredMessage {
   durationMs?: number;
   thumbnailBase64?: string;
   mediaDataUrl?: string; // Stored locally in IndexedDB only when restored/sent on web
+  mediaObjectPath?: string;
+  uploadProgress?: number; // 0..1 while uploading encrypted media
+  replyTo?: ReplyReference;
 }
 
 export interface PartnerPresence {

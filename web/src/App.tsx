@@ -14,6 +14,8 @@ import { isAllowedUser, isUidAllowlistConfigured, myFallbackNameFor, partnerName
 import { getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
 import { decryptBackupFile, exportEncryptedBackupBlob } from './lib/crypto';
 import { decryptEcdhMessage, encryptEcdhMessage, getOrCreateWebEcdhIdentity, getWebDeviceId } from './lib/ecdh';
+import { PreparedWebMedia, decryptMediaBytes, encryptMediaBytes } from './lib/media';
+import { deleteEncryptedMedia, downloadEncryptedMedia, isSupabaseConfigured, uploadEncryptedMedia } from './lib/supabaseStorage';
 import {
   loadBackupMeta,
   loadSecuritySettings,
@@ -24,7 +26,7 @@ import {
   verifyWebPin,
   WebSecuritySettings,
 } from './lib/security';
-import { BackupMetadata, MyProfile, PartnerPresence, StoredMessage } from './types';
+import { BackupMetadata, MyProfile, PartnerPresence, ReplyReference, StoredMessage } from './types';
 import { LoginScreen } from './components/LoginScreen';
 import { LockScreen } from './components/LockScreen';
 import { ChatView } from './components/ChatView';
@@ -242,7 +244,40 @@ export const App: React.FC = () => {
 
         try {
           const plainJson = await decryptEcdhMessage(ciphertext, senderPub, logicalId);
-          const payload = JSON.parse(plainJson) as { t?: string; body?: string; fn?: string; mt?: string; sz?: number; dur?: number; th?: string };
+          const payload = JSON.parse(plainJson) as {
+            t?: string;
+            body?: string;
+            fn?: string;
+            mt?: string;
+            sz?: number;
+            dur?: number;
+            th?: string;
+            mp?: string;
+            mk?: string;
+            rt?: ReplyReference;
+          };
+
+          let mediaDataUrl: string | undefined;
+          if (payload.mp && payload.mk && auth?.currentUser) {
+            try {
+              const idToken = await auth.currentUser.getIdToken(false);
+              const encBytes = await downloadEncryptedMedia(payload.mp, idToken);
+              const plainBytes = await decryptMediaBytes(encBytes, payload.mk, logicalId);
+              const mime = payload.mt || 'application/octet-stream';
+              const ab = plainBytes.buffer.slice(plainBytes.byteOffset, plainBytes.byteOffset + plainBytes.byteLength) as ArrayBuffer;
+              const blob = new Blob([ab], { type: mime });
+              mediaDataUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result));
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(blob);
+              });
+              deleteEncryptedMedia(payload.mp, idToken).catch(() => undefined);
+            } catch {
+              // Keep thumbnail/metadata even if cloud blob already expired
+            }
+          }
+
           const incoming: StoredMessage = {
             id: logicalId,
             senderUid,
@@ -257,6 +292,9 @@ export const App: React.FC = () => {
             sizeBytes: payload.sz,
             durationMs: payload.dur,
             thumbnailBase64: payload.th,
+            mediaDataUrl,
+            mediaObjectPath: payload.mp,
+            replyTo: payload.rt,
           };
           await putMessage(incoming);
           setMessages((prev) => {
@@ -370,7 +408,195 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSendText = async (text: string) => {
+  const dispatchRelayPayload = async (
+    logicalId: string,
+    msgType: StoredMessage['type'],
+    payloadJson: string,
+    now: number,
+    expiresAt: number,
+    mediaObjectPath = ''
+  ): Promise<boolean> => {
+    const pUid = uid ? partnerUidFor(uid) : null;
+    if (!uid || !db || !pUid) return false;
+
+    let androidKey = partnerPresence.ecdhPublicKey || '';
+    let webKey = partnerPresence.webEcdhPublicKey || '';
+    let webDevicesMap: Record<string, { pubKey?: string; updatedAt?: number }> =
+      partnerPresence.webDevices || {};
+
+    if (!androidKey && !webKey && Object.keys(webDevicesMap).length === 0) {
+      const partnerSnap = await getDoc(doc(db, 'users', pUid));
+      const partnerData = partnerSnap.exists() ? partnerSnap.data() : {};
+      androidKey = (partnerData.ecdhPublicKey as string) || '';
+      webKey = (partnerData.webEcdhPublicKey as string) || '';
+      webDevicesMap =
+        (partnerData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || {};
+    }
+
+    const writePromises: Promise<unknown>[] = [];
+
+    if (androidKey) {
+      writePromises.push(
+        encryptEcdhMessage(payloadJson, androidKey, logicalId).then((enc) =>
+          setDoc(doc(db!, 'relay', `${logicalId}_a`), {
+            id: logicalId,
+            senderUid: uid,
+            recipientUid: pUid,
+            type: msgType,
+            encVersion: 'ecdh-v1',
+            targetPlatform: 'android',
+            senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+            ciphertext: enc.ciphertextBase64,
+            mediaObjectPath,
+            createdAt: now,
+            expiresAt,
+          })
+        )
+      );
+    }
+
+    const activeEntries = Object.entries(webDevicesMap)
+      .filter(([, info]) => Boolean(info?.pubKey) && (!info?.updatedAt || now - Number(info.updatedAt) < 30 * 24 * 60 * 60 * 1000))
+      .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+      .slice(0, 5);
+
+    if (activeEntries.length > 0) {
+      for (const [devId, info] of activeEntries) {
+        writePromises.push(
+          encryptEcdhMessage(payloadJson, info.pubKey as string, logicalId).then((enc) =>
+            setDoc(doc(db!, 'relay', `${logicalId}_w_${devId}`), {
+              id: logicalId,
+              senderUid: uid,
+              recipientUid: pUid,
+              type: msgType,
+              encVersion: 'ecdh-v1',
+              targetPlatform: 'web',
+              targetDeviceId: devId,
+              senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+              ciphertext: enc.ciphertextBase64,
+              mediaObjectPath,
+              createdAt: now,
+              expiresAt,
+            })
+          )
+        );
+      }
+    } else if (webKey) {
+      writePromises.push(
+        encryptEcdhMessage(payloadJson, webKey, logicalId).then((enc) =>
+          setDoc(doc(db!, 'relay', `${logicalId}_w`), {
+            id: logicalId,
+            senderUid: uid,
+            recipientUid: pUid,
+            type: msgType,
+            encVersion: 'ecdh-v1',
+            targetPlatform: 'web',
+            senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+            ciphertext: enc.ciphertextBase64,
+            mediaObjectPath,
+            createdAt: now,
+            expiresAt,
+          })
+        )
+      );
+    }
+
+    if (writePromises.length > 0) {
+      await Promise.all(writePromises);
+      return true;
+    }
+    return false;
+  };
+
+  const handleSendMedia = async (media: PreparedWebMedia, replyTo?: ReplyReference) => {
+    if (!uid) return;
+    const now = Date.now();
+    const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
+    const logicalId = crypto.randomUUID();
+
+    if (isDemoMode || !isSupabaseConfigured() || !auth?.currentUser) {
+      const localMsg: StoredMessage = {
+        id: logicalId,
+        senderUid: uid,
+        type: media.type,
+        timestamp: now,
+        status: isDemoMode ? 'SEEN' : 'PENDING',
+        isDeleted: false,
+        expiresAt,
+        text: '',
+        fileName: media.fileName,
+        mimeType: media.mimeType,
+        sizeBytes: media.sizeBytes,
+        durationMs: media.durationMs,
+        thumbnailBase64: media.thumbnailBase64,
+        mediaDataUrl: media.dataUrl,
+        replyTo,
+      };
+      if (!isDemoMode) await putMessage(localMsg);
+      setMessages((prev) => [...prev, localMsg]);
+      return;
+    }
+
+    const objectPath = `${uid}/${logicalId}.enc`;
+    const localMsg: StoredMessage = {
+      id: logicalId,
+      senderUid: uid,
+      type: media.type,
+      timestamp: now,
+      status: 'UPLOADING',
+      uploadProgress: 0.05,
+      isDeleted: false,
+      expiresAt,
+      text: '',
+      fileName: media.fileName,
+      mimeType: media.mimeType,
+      sizeBytes: media.sizeBytes,
+      durationMs: media.durationMs,
+      thumbnailBase64: media.thumbnailBase64,
+      mediaDataUrl: media.dataUrl,
+      mediaObjectPath: objectPath,
+      replyTo,
+    };
+    await putMessage(localMsg);
+    setMessages((prev) => [...prev, localMsg]);
+
+    try {
+      const { encryptedBytes, mediaKeyBase64 } = await encryptMediaBytes(media.bytes, logicalId);
+      const idToken = await auth.currentUser.getIdToken(false);
+      await uploadEncryptedMedia(objectPath, encryptedBytes, idToken, (fraction) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === logicalId ? { ...m, uploadProgress: fraction } : m))
+        );
+      });
+
+      const payloadJson = JSON.stringify({
+        t: media.type,
+        fn: media.fileName,
+        mt: media.mimeType,
+        sz: media.sizeBytes,
+        dur: media.durationMs,
+        mp: objectPath,
+        mk: mediaKeyBase64,
+        ...(media.thumbnailBase64 ? { th: media.thumbnailBase64 } : {}),
+        ...(replyTo ? { rt: replyTo } : {}),
+      });
+
+      const ok = await dispatchRelayPayload(logicalId, media.type, payloadJson, now, expiresAt, objectPath);
+      const finalMsg: StoredMessage = {
+        ...localMsg,
+        status: ok ? 'SENT' : 'PENDING',
+        uploadProgress: 1,
+      };
+      await putMessage(finalMsg);
+      setMessages((prev) => prev.map((m) => (m.id === logicalId ? finalMsg : m)));
+    } catch {
+      const failedMsg: StoredMessage = { ...localMsg, status: 'FAILED', uploadProgress: 0 };
+      await putMessage(failedMsg);
+      setMessages((prev) => prev.map((m) => (m.id === logicalId ? failedMsg : m)));
+    }
+  };
+
+  const handleSendText = async (text: string, replyTo?: ReplyReference) => {
     if (!uid) return;
     typingActiveRef.current = false;
     const now = Date.now();
@@ -387,6 +613,7 @@ export const App: React.FC = () => {
         isDeleted: false,
         expiresAt,
         text,
+        replyTo,
       };
       setMessages((prev) => [...prev, demoMsg]);
       return;
@@ -402,86 +629,19 @@ export const App: React.FC = () => {
       isDeleted: false,
       expiresAt,
       text,
+      replyTo,
     };
     await putMessage(msg);
     setMessages((prev) => [...prev, msg]);
 
-    const pUid = partnerUidFor(uid);
-    if (!db || !pUid) return;
-
     try {
-      const partnerSnap = await getDoc(doc(db, 'users', pUid));
-      const partnerData = partnerSnap.exists() ? partnerSnap.data() : {};
-      const androidKey = (partnerData.ecdhPublicKey as string) || partnerPresence.ecdhPublicKey || '';
-      const webKey = (partnerData.webEcdhPublicKey as string) || partnerPresence.webEcdhPublicKey || '';
-      const payloadJson = JSON.stringify({ t: 'TEXT', body: text });
-
-      let sentAny = false;
-
-      if (androidKey) {
-        const enc = await encryptEcdhMessage(payloadJson, androidKey, logicalId);
-        await setDoc(doc(db, 'relay', `${logicalId}_a`), {
-          id: logicalId,
-          senderUid: uid,
-          recipientUid: pUid,
-          type: 'TEXT',
-          encVersion: 'ecdh-v1',
-          targetPlatform: 'android',
-          senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
-          ciphertext: enc.ciphertextBase64,
-          mediaObjectPath: '',
-          createdAt: now,
-          expiresAt,
-        });
-        sentAny = true;
-      }
-
-      // Encrypt & deliver to EVERY active partner Web browser (Phone Web + PC Web etc.)
-      const webDevicesMap = (partnerData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }> | undefined) || {};
-      const activeEntries = Object.entries(webDevicesMap)
-        .filter(([, info]) => Boolean(info?.pubKey) && (!info?.updatedAt || now - Number(info.updatedAt) < 30 * 24 * 60 * 60 * 1000))
-        .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
-        .slice(0, 5);
-
-      if (activeEntries.length > 0) {
-        for (const [devId, info] of activeEntries) {
-          const enc = await encryptEcdhMessage(payloadJson, info.pubKey as string, logicalId);
-          await setDoc(doc(db, 'relay', `${logicalId}_w_${devId}`), {
-            id: logicalId,
-            senderUid: uid,
-            recipientUid: pUid,
-            type: 'TEXT',
-            encVersion: 'ecdh-v1',
-            targetPlatform: 'web',
-            targetDeviceId: devId,
-            senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
-            ciphertext: enc.ciphertextBase64,
-            mediaObjectPath: '',
-            createdAt: now,
-            expiresAt,
-          });
-          sentAny = true;
-        }
-      } else if (webKey) {
-        // Fallback for older web clients that only published webEcdhPublicKey
-        const enc = await encryptEcdhMessage(payloadJson, webKey, logicalId);
-        await setDoc(doc(db, 'relay', `${logicalId}_w`), {
-          id: logicalId,
-          senderUid: uid,
-          recipientUid: pUid,
-          type: 'TEXT',
-          encVersion: 'ecdh-v1',
-          targetPlatform: 'web',
-          senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
-          ciphertext: enc.ciphertextBase64,
-          mediaObjectPath: '',
-          createdAt: now,
-          expiresAt,
-        });
-        sentAny = true;
-      }
-
-      if (sentAny) {
+      const payloadJson = JSON.stringify({
+        t: 'TEXT',
+        body: text,
+        ...(replyTo ? { rt: replyTo } : {}),
+      });
+      const sent = await dispatchRelayPayload(logicalId, 'TEXT', payloadJson, now, expiresAt);
+      if (sent) {
         const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
         await putMessage(sentMsg);
         setMessages((prev) => prev.map((m) => (m.id === logicalId ? sentMsg : m)));
@@ -604,6 +764,13 @@ export const App: React.FC = () => {
         isDeleted: false,
         expiresAt: now,
         text: 'Haan, tumi khaiso?',
+        replyTo: {
+          id: 'd3',
+          senderUid: demoPartner,
+          senderName: 'My love',
+          preview: 'Khaiso?',
+          type: 'TEXT',
+        },
       },
       {
         id: 'd6',
@@ -798,6 +965,7 @@ export const App: React.FC = () => {
       }}
       onDraftChange={isDemoMode ? () => undefined : handleDraftChange}
       onSendText={handleSendText}
+      onSendMedia={handleSendMedia}
       onDeleteMessage={handleDeleteMessage}
     />
   );
