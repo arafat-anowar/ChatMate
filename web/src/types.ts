@@ -36,6 +36,7 @@ export interface PartnerPresence {
   publicKey?: string;
   ecdhPublicKey?: string;
   webEcdhPublicKey?: string;
+  webDevices?: Record<string, { pubKey: string; updatedAt: number }>;
 }
 
 export interface MyProfile {

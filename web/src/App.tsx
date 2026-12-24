@@ -13,7 +13,7 @@ import { auth, db } from './lib/firebase';
 import { isAllowedUser, isUidAllowlistConfigured, myFallbackNameFor, partnerNameFor, partnerUidFor } from './config';
 import { getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
 import { decryptBackupFile, exportEncryptedBackupBlob } from './lib/crypto';
-import { decryptEcdhMessage, encryptEcdhMessage, getOrCreateWebEcdhIdentity } from './lib/ecdh';
+import { decryptEcdhMessage, encryptEcdhMessage, getOrCreateWebEcdhIdentity, getWebDeviceId } from './lib/ecdh';
 import {
   loadBackupMeta,
   loadSecuritySettings,
@@ -151,12 +151,24 @@ export const App: React.FC = () => {
     const firestoreDb = db;
     setPresence(uid, true, false);
 
-    // Publish Web ECDH public key so Android & Web can encrypt messages to this browser.
+    const myDeviceId = getWebDeviceId();
+
+    // Publish this browser's ECDH public key under webDevices.{deviceId} so multiple
+    // browsers (e.g. Phone Web + PC Web) NEVER overwrite each other's encryption keys.
     getOrCreateWebEcdhIdentity()
       .then((identity) =>
         setDoc(
           doc(firestoreDb, 'users', uid),
-          { webEcdhPublicKey: identity.publicKeySpkiBase64, updatedAt: Date.now() },
+          {
+            webEcdhPublicKey: identity.publicKeySpkiBase64,
+            webDevices: {
+              [myDeviceId]: {
+                pubKey: identity.publicKeySpkiBase64,
+                updatedAt: Date.now(),
+              },
+            },
+            updatedAt: Date.now(),
+          },
           { merge: true }
         )
       )
@@ -203,11 +215,12 @@ export const App: React.FC = () => {
             publicKey: (data.publicKey as string) || undefined,
             ecdhPublicKey: (data.ecdhPublicKey as string) || undefined,
             webEcdhPublicKey: (data.webEcdhPublicKey as string) || undefined,
+            webDevices: (data.webDevices as PartnerPresence['webDevices']) || undefined,
           });
         })
       : () => undefined;
 
-    // Subscribe to incoming encrypted relay messages addressed to this user
+    // Subscribe to incoming encrypted relay messages addressed to this user / browser
     const relayQuery = query(collection(firestoreDb, 'relay'), where('recipientUid', '==', uid));
     const unsubRelay = onSnapshot(relayQuery, (snap) => {
       snap.docs.forEach(async (docSnap) => {
@@ -215,6 +228,8 @@ export const App: React.FC = () => {
         if (data.encVersion !== 'ecdh-v1') return;
         // Skip docs explicitly targeted at Android so Android still receives & deletes its own copy
         if (data.targetPlatform === 'android') return;
+        // Skip docs targeted at a different browser device (Phone Web vs PC Web)
+        if (data.targetDeviceId && data.targetDeviceId !== myDeviceId) return;
 
         const senderUid = String(data.senderUid || '');
         const ciphertext = String(data.ciphertext || '');
@@ -405,7 +420,34 @@ export const App: React.FC = () => {
         sentAny = true;
       }
 
-      if (webKey) {
+      // Encrypt & deliver to EVERY active partner Web browser (Phone Web + PC Web etc.)
+      const webDevicesMap = (partnerData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }> | undefined) || {};
+      const activeEntries = Object.entries(webDevicesMap)
+        .filter(([, info]) => Boolean(info?.pubKey) && (!info?.updatedAt || now - Number(info.updatedAt) < 30 * 24 * 60 * 60 * 1000))
+        .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+        .slice(0, 5);
+
+      if (activeEntries.length > 0) {
+        for (const [devId, info] of activeEntries) {
+          const enc = await encryptEcdhMessage(payloadJson, info.pubKey as string, logicalId);
+          await setDoc(doc(db, 'relay', `${logicalId}_w_${devId}`), {
+            id: logicalId,
+            senderUid: uid,
+            recipientUid: pUid,
+            type: 'TEXT',
+            encVersion: 'ecdh-v1',
+            targetPlatform: 'web',
+            targetDeviceId: devId,
+            senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+            ciphertext: enc.ciphertextBase64,
+            mediaObjectPath: '',
+            createdAt: now,
+            expiresAt,
+          });
+          sentAny = true;
+        }
+      } else if (webKey) {
+        // Fallback for older web clients that only published webEcdhPublicKey
         const enc = await encryptEcdhMessage(payloadJson, webKey, logicalId);
         await setDoc(doc(db, 'relay', `${logicalId}_w`), {
           id: logicalId,

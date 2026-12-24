@@ -3,7 +3,16 @@
 
 const STORAGE_PRIV_JWK = 'chatmate_web_ecdh_priv_jwk';
 const STORAGE_PUB_SPKI = 'chatmate_web_ecdh_pub_spki';
+const STORAGE_DEVICE_ID = 'chatmate_web_device_id';
 const HKDF_INFO = new TextEncoder().encode('chatmate-e2ee-v1');
+
+export function getWebDeviceId(): string {
+  const existing = localStorage.getItem(STORAGE_DEVICE_ID);
+  if (existing && /^[a-z0-9]{6,16}$/i.test(existing)) return existing;
+  const fresh = crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+  localStorage.setItem(STORAGE_DEVICE_ID, fresh);
+  return fresh;
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';

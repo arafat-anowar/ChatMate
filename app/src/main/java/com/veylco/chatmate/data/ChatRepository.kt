@@ -759,32 +759,66 @@ class ChatRepository(
 
         messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
 
-        // 2b. Mirror an ECDH-encrypted copy to Web if partner has published a Web ECDH public key.
-        val partnerWebKey = _partnerPresence.value.webEcdhPublicKeyBase64
-            ?: runCatching {
-                db.collection("users").document(partnerUid).get().await().getString("webEcdhPublicKey")
-            }.getOrNull()?.takeIf { it.isNotBlank() }
-        if (partnerWebKey != null) {
-            runCatching {
-                val webCipher = ecdhBridge.encrypt(
-                    plaintextJson = payload.toJsonString(),
-                    peerPublicKeySpkiBase64 = partnerWebKey,
-                    messageId = entity.id
-                )
-                val webRelayDoc = hashMapOf(
-                    "id" to entity.id,
-                    "senderUid" to myUid,
-                    "recipientUid" to partnerUid,
-                    "type" to payload.type.name,
-                    "encVersion" to "ecdh-v1",
-                    "targetPlatform" to "web",
-                    "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
-                    "ciphertext" to webCipher,
-                    "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
-                    "createdAt" to entity.timestamp,
-                    "expiresAt" to entity.expiresAt
-                )
-                db.collection("relay").document("${entity.id}_w").set(webRelayDoc).await()
+        // 2b. Mirror an ECDH-encrypted copy to every active partner Web browser (Phone Web + PC Web).
+        runCatching {
+            val partnerSnap = db.collection("users").document(partnerUid).get().await()
+            val webDevicesRaw = partnerSnap.get("webDevices") as? Map<*, *>
+            val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+            val targets = webDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
+                val devId = devIdAny as? String ?: return@mapNotNull null
+                val info = infoAny as? Map<*, *> ?: return@mapNotNull null
+                val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+                if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
+                devId to pub
+            }?.take(5).orEmpty()
+
+            if (targets.isNotEmpty()) {
+                targets.forEach { (devId, pubKey) ->
+                    val webCipher = ecdhBridge.encrypt(
+                        plaintextJson = payload.toJsonString(),
+                        peerPublicKeySpkiBase64 = pubKey,
+                        messageId = entity.id
+                    )
+                    val webRelayDoc = hashMapOf(
+                        "id" to entity.id,
+                        "senderUid" to myUid,
+                        "recipientUid" to partnerUid,
+                        "type" to payload.type.name,
+                        "encVersion" to "ecdh-v1",
+                        "targetPlatform" to "web",
+                        "targetDeviceId" to devId,
+                        "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
+                        "ciphertext" to webCipher,
+                        "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
+                        "createdAt" to entity.timestamp,
+                        "expiresAt" to entity.expiresAt
+                    )
+                    db.collection("relay").document("${entity.id}_w_$devId").set(webRelayDoc).await()
+                }
+            } else {
+                val fallbackWebKey = partnerSnap.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() }
+                if (fallbackWebKey != null) {
+                    val webCipher = ecdhBridge.encrypt(
+                        plaintextJson = payload.toJsonString(),
+                        peerPublicKeySpkiBase64 = fallbackWebKey,
+                        messageId = entity.id
+                    )
+                    val webRelayDoc = hashMapOf(
+                        "id" to entity.id,
+                        "senderUid" to myUid,
+                        "recipientUid" to partnerUid,
+                        "type" to payload.type.name,
+                        "encVersion" to "ecdh-v1",
+                        "targetPlatform" to "web",
+                        "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
+                        "ciphertext" to webCipher,
+                        "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
+                        "createdAt" to entity.timestamp,
+                        "expiresAt" to entity.expiresAt
+                    )
+                    db.collection("relay").document("${entity.id}_w").set(webRelayDoc).await()
+                }
             }
         }
 
