@@ -8,11 +8,12 @@ import {
   updatePassword,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, where } from 'firebase/firestore';
 import { auth, db } from './lib/firebase';
 import { isAllowedUser, isUidAllowlistConfigured, myFallbackNameFor, partnerNameFor, partnerUidFor } from './config';
 import { getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
 import { decryptBackupFile, exportEncryptedBackupBlob } from './lib/crypto';
+import { decryptEcdhMessage, encryptEcdhMessage, getOrCreateWebEcdhIdentity } from './lib/ecdh';
 import {
   loadBackupMeta,
   loadSecuritySettings,
@@ -144,12 +145,24 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // Load own profile & subscribe to partner presence/typing/name/photo
+  // Load own profile, publish Web ECDH public key & subscribe to partner presence/relay/events
   useEffect(() => {
     if (!uid || !db) return;
+    const firestoreDb = db;
     setPresence(uid, true, false);
 
-    getDoc(doc(db, 'users', uid))
+    // Publish Web ECDH public key so Android & Web can encrypt messages to this browser.
+    getOrCreateWebEcdhIdentity()
+      .then((identity) =>
+        setDoc(
+          doc(firestoreDb, 'users', uid),
+          { webEcdhPublicKey: identity.publicKeySpkiBase64, updatedAt: Date.now() },
+          { merge: true }
+        )
+      )
+      .catch(() => undefined);
+
+    getDoc(doc(firestoreDb, 'users', uid))
       .then((snap) => {
         if (snap.exists()) {
           const data = snap.data();
@@ -163,36 +176,135 @@ export const App: React.FC = () => {
       .catch(() => undefined);
 
     const pUid = partnerUidFor(uid);
-    if (!pUid) return;
-    const unsub = onSnapshot(doc(db, 'users', pUid), (snap) => {
-      if (!snap.exists()) return;
-      const data = snap.data();
-      const rawTyping = Boolean(data.typing);
-      const typingAt = Number(data.typingAt || 0);
-      const freshTyping = rawTyping && (typingAt === 0 || Date.now() - typingAt < 12_000);
+    const unsubPartner = pUid
+      ? onSnapshot(doc(firestoreDb, 'users', pUid), (snap) => {
+          if (!snap.exists()) return;
+          const data = snap.data();
+          const rawTyping = Boolean(data.typing);
+          const typingAt = Number(data.typingAt || 0);
+          const freshTyping = rawTyping && (typingAt === 0 || Date.now() - typingAt < 12_000);
 
-      if (partnerTypingClearTimerRef.current) {
-        window.clearTimeout(partnerTypingClearTimerRef.current);
-      }
-      if (freshTyping) {
-        partnerTypingClearTimerRef.current = window.setTimeout(() => {
-          setPartnerPresence((prev) => ({ ...prev, typing: false }));
-        }, 10_000);
-      }
+          if (partnerTypingClearTimerRef.current) {
+            window.clearTimeout(partnerTypingClearTimerRef.current);
+          }
+          if (freshTyping) {
+            partnerTypingClearTimerRef.current = window.setTimeout(() => {
+              setPartnerPresence((prev) => ({ ...prev, typing: false }));
+            }, 10_000);
+          }
 
-      setPartnerPresence({
-        online: Boolean(data.online),
-        lastSeen: Number(data.lastSeen || 0),
-        typing: freshTyping,
-        typingAt,
-        displayName: (data.displayName as string) || undefined,
-        photoBase64: (data.photoBase64 as string) || undefined,
-        publicKey: (data.publicKey as string) || undefined,
+          setPartnerPresence({
+            online: Boolean(data.online),
+            lastSeen: Number(data.lastSeen || 0),
+            typing: freshTyping,
+            typingAt,
+            displayName: (data.displayName as string) || undefined,
+            photoBase64: (data.photoBase64 as string) || undefined,
+            publicKey: (data.publicKey as string) || undefined,
+            ecdhPublicKey: (data.ecdhPublicKey as string) || undefined,
+            webEcdhPublicKey: (data.webEcdhPublicKey as string) || undefined,
+          });
+        })
+      : () => undefined;
+
+    // Subscribe to incoming encrypted relay messages addressed to this user
+    const relayQuery = query(collection(firestoreDb, 'relay'), where('recipientUid', '==', uid));
+    const unsubRelay = onSnapshot(relayQuery, (snap) => {
+      snap.docs.forEach(async (docSnap) => {
+        const data = docSnap.data();
+        if (data.encVersion !== 'ecdh-v1') return;
+        // Skip docs explicitly targeted at Android so Android still receives & deletes its own copy
+        if (data.targetPlatform === 'android') return;
+
+        const senderUid = String(data.senderUid || '');
+        const ciphertext = String(data.ciphertext || '');
+        const senderPub = String(data.senderEcdhPublicKey || '');
+        const logicalId = String(data.id || docSnap.id);
+        const createdAt = Number(data.createdAt || Date.now());
+        const expiresAt = Number(data.expiresAt || createdAt + 7 * 24 * 60 * 60 * 1000);
+        if (!senderUid || !ciphertext || !senderPub || !logicalId) return;
+
+        try {
+          const plainJson = await decryptEcdhMessage(ciphertext, senderPub, logicalId);
+          const payload = JSON.parse(plainJson) as { t?: string; body?: string; fn?: string; mt?: string; sz?: number; dur?: number; th?: string };
+          const incoming: StoredMessage = {
+            id: logicalId,
+            senderUid,
+            type: (payload.t as StoredMessage['type']) || 'TEXT',
+            timestamp: createdAt,
+            status: 'DELIVERED',
+            isDeleted: false,
+            expiresAt,
+            text: payload.body || '',
+            fileName: payload.fn,
+            mimeType: payload.mt,
+            sizeBytes: payload.sz,
+            durationMs: payload.dur,
+            thumbnailBase64: payload.th,
+          };
+          await putMessage(incoming);
+          setMessages((prev) => {
+            if (prev.some((m) => m.id === incoming.id)) return prev;
+            return [...prev, incoming].sort((a, b) => a.timestamp - b.timestamp);
+          });
+
+          // Delete temporary relay doc and acknowledge delivery
+          await deleteDoc(doc(firestoreDb, 'relay', docSnap.id)).catch(() => undefined);
+          const eventId = crypto.randomUUID();
+          const now = Date.now();
+          await setDoc(doc(firestoreDb, 'events', eventId), {
+            id: eventId,
+            senderUid: uid,
+            recipientUid: senderUid,
+            messageId: logicalId,
+            eventType: 'DELIVERED',
+            createdAt: now,
+            expiresAt: now + 7 * 24 * 60 * 60 * 1000,
+          }).catch(() => undefined);
+        } catch {
+          // Wait for matching device or ignore undecryptable doc
+        }
+      });
+    });
+
+    // Subscribe to delivery/seen/delete events
+    const eventsQuery = query(collection(firestoreDb, 'events'), where('recipientUid', '==', uid));
+    const unsubEvents = onSnapshot(eventsQuery, (snap) => {
+      snap.docs.forEach(async (docSnap) => {
+        const data = docSnap.data();
+        const messageId = String(data.messageId || '');
+        const eventType = String(data.eventType || '');
+        if (!messageId || !eventType) return;
+
+        if (eventType === 'DELIVERED' || eventType === 'SEEN') {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId && m.status !== 'DELETED'
+                ? { ...m, status: eventType as StoredMessage['status'] }
+                : m
+            )
+          );
+          const all = await getAllMessages();
+          const found = all.find((m) => m.id === messageId);
+          if (found && !found.isDeleted) {
+            await putMessage({ ...found, status: eventType as StoredMessage['status'] });
+          }
+        } else if (eventType === 'DELETE') {
+          await markMessageDeleted(messageId);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId ? { ...m, isDeleted: true, status: 'DELETED', text: '' } : m
+            )
+          );
+        }
+        await deleteDoc(doc(firestoreDb, 'events', docSnap.id)).catch(() => undefined);
       });
     });
 
     return () => {
-      unsub();
+      unsubPartner();
+      unsubRelay();
+      unsubEvents();
       if (partnerTypingClearTimerRef.current) {
         window.clearTimeout(partnerTypingClearTimerRef.current);
       }
@@ -246,18 +358,79 @@ export const App: React.FC = () => {
     if (!uid) return;
     typingActiveRef.current = false;
     setPresence(uid, true, false);
+    const now = Date.now();
+    const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
+    const logicalId = crypto.randomUUID();
+
     const msg: StoredMessage = {
-      id: crypto.randomUUID(),
+      id: logicalId,
       senderUid: uid,
       type: 'TEXT',
-      timestamp: Date.now(),
-      status: 'SENT',
+      timestamp: now,
+      status: 'PENDING',
       isDeleted: false,
-      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+      expiresAt,
       text,
     };
     await putMessage(msg);
     setMessages((prev) => [...prev, msg]);
+
+    const pUid = partnerUidFor(uid);
+    if (!db || !pUid) return;
+
+    try {
+      const partnerSnap = await getDoc(doc(db, 'users', pUid));
+      const partnerData = partnerSnap.exists() ? partnerSnap.data() : {};
+      const androidKey = (partnerData.ecdhPublicKey as string) || partnerPresence.ecdhPublicKey || '';
+      const webKey = (partnerData.webEcdhPublicKey as string) || partnerPresence.webEcdhPublicKey || '';
+      const payloadJson = JSON.stringify({ t: 'TEXT', body: text });
+
+      let sentAny = false;
+
+      if (androidKey) {
+        const enc = await encryptEcdhMessage(payloadJson, androidKey, logicalId);
+        await setDoc(doc(db, 'relay', `${logicalId}_a`), {
+          id: logicalId,
+          senderUid: uid,
+          recipientUid: pUid,
+          type: 'TEXT',
+          encVersion: 'ecdh-v1',
+          targetPlatform: 'android',
+          senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+          ciphertext: enc.ciphertextBase64,
+          mediaObjectPath: '',
+          createdAt: now,
+          expiresAt,
+        });
+        sentAny = true;
+      }
+
+      if (webKey) {
+        const enc = await encryptEcdhMessage(payloadJson, webKey, logicalId);
+        await setDoc(doc(db, 'relay', `${logicalId}_w`), {
+          id: logicalId,
+          senderUid: uid,
+          recipientUid: pUid,
+          type: 'TEXT',
+          encVersion: 'ecdh-v1',
+          targetPlatform: 'web',
+          senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+          ciphertext: enc.ciphertextBase64,
+          mediaObjectPath: '',
+          createdAt: now,
+          expiresAt,
+        });
+        sentAny = true;
+      }
+
+      if (sentAny) {
+        const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
+        await putMessage(sentMsg);
+        setMessages((prev) => prev.map((m) => (m.id === logicalId ? sentMsg : m)));
+      }
+    } catch {
+      // Keep PENDING locally if offline or partner has not yet published a key
+    }
   };
 
   const handleDeleteMessage = async (id: string) => {
@@ -265,6 +438,22 @@ export const App: React.FC = () => {
     setMessages((prev) =>
       prev.map((m) => (m.id === id ? { ...m, isDeleted: true, status: 'DELETED', text: '' } : m))
     );
+    const pUid = uid ? partnerUidFor(uid) : null;
+    if (!uid || !db || !pUid) return;
+    await deleteDoc(doc(db, 'relay', `${id}_a`)).catch(() => undefined);
+    await deleteDoc(doc(db, 'relay', `${id}_w`)).catch(() => undefined);
+    const eventId = crypto.randomUUID();
+    const now = Date.now();
+    await setDoc(doc(db, 'events', eventId), {
+      id: eventId,
+      senderUid: uid,
+      recipientUid: pUid,
+      messageId: id,
+      eventType: 'DELETE',
+      mediaObjectPath: '',
+      createdAt: now,
+      expiresAt: now + 7 * 24 * 60 * 60 * 1000,
+    }).catch(() => undefined);
   };
 
   const showStatus = (msg: string, isErr = false) => {

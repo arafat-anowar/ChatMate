@@ -27,6 +27,7 @@ import com.veylco.chatmate.data.remote.PushNotificationClient
 import com.veylco.chatmate.data.remote.SupabaseStorageClient
 import com.veylco.chatmate.media.PreparedMedia
 import com.veylco.chatmate.security.CryptoManager
+import com.veylco.chatmate.security.EcdhBridgeCrypto
 import com.veylco.chatmate.security.EncryptedMediaStore
 import com.veylco.chatmate.service.NotificationHelper
 import com.google.firebase.Firebase
@@ -57,6 +58,7 @@ data class PartnerPresence(
     val lastSeen: Long = 0L,
     val typing: Boolean = false,
     val publicKeyBase64: String? = null,
+    val webEcdhPublicKeyBase64: String? = null,
     val displayName: String? = null,
     val photoBase64: String? = null
 )
@@ -78,6 +80,7 @@ class ChatRepository(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = context.getSharedPreferences("chatmate_meta", Context.MODE_PRIVATE)
+    private val ecdhBridge = EcdhBridgeCrypto(context, cryptoManager)
 
     val isFirebaseInitialized: Boolean
         get() = runCatching { FirebaseApp.getApps(context).isNotEmpty() }.getOrDefault(false)
@@ -294,6 +297,7 @@ class ChatRepository(
         val token = runCatching { Firebase.messaging.token.await() }.getOrNull()
         val data = buildMap<String, Any> {
             put("publicKey", myPubKey)
+            put("ecdhPublicKey", ecdhBridge.publicKeySpkiBase64)
             put("online", true)
             put("lastSeen", System.currentTimeMillis())
             put("typing", false)
@@ -644,6 +648,7 @@ class ChatRepository(
                             lastSeen = snap.getLong("lastSeen") ?: 0L,
                             typing = isFreshTyping,
                             publicKeyBase64 = pubKey ?: prefs.getString(KEY_PARTNER_PUBKEY, null),
+                            webEcdhPublicKeyBase64 = snap.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() },
                             displayName = snap.getString("displayName")?.takeIf { it.isNotBlank() },
                             photoBase64 = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
                         )
@@ -754,6 +759,35 @@ class ChatRepository(
 
         messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
 
+        // 2b. Mirror an ECDH-encrypted copy to Web if partner has published a Web ECDH public key.
+        val partnerWebKey = _partnerPresence.value.webEcdhPublicKeyBase64
+            ?: runCatching {
+                db.collection("users").document(partnerUid).get().await().getString("webEcdhPublicKey")
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (partnerWebKey != null) {
+            runCatching {
+                val webCipher = ecdhBridge.encrypt(
+                    plaintextJson = payload.toJsonString(),
+                    peerPublicKeySpkiBase64 = partnerWebKey,
+                    messageId = entity.id
+                )
+                val webRelayDoc = hashMapOf(
+                    "id" to entity.id,
+                    "senderUid" to myUid,
+                    "recipientUid" to partnerUid,
+                    "type" to payload.type.name,
+                    "encVersion" to "ecdh-v1",
+                    "targetPlatform" to "web",
+                    "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
+                    "ciphertext" to webCipher,
+                    "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
+                    "createdAt" to entity.timestamp,
+                    "expiresAt" to entity.expiresAt
+                )
+                db.collection("relay").document("${entity.id}_w").set(webRelayDoc).await()
+            }
+        }
+
         // 3. Trigger contentless high-priority FCM push via Supabase Edge Function.
         pushClient.notifyNewMessage(idToken, partnerUid).onFailure { err ->
             Log.w(TAG, err.message ?: "Push trigger failed")
@@ -767,22 +801,36 @@ class ChatRepository(
         showNotification: Boolean = true
     ) {
         val db = firestore ?: return
+        val targetPlatform = data["targetPlatform"] as? String
+        // Leave Web-targeted relay docs for the partner's browser to receive and delete.
+        if (targetPlatform == "web") return
+
         val senderUid = data["senderUid"] as? String ?: return
         val ciphertext = data["ciphertext"] as? String ?: return
+        val logicalId = (data["id"] as? String)?.takeIf { it.isNotBlank() } ?: docId
+        val encVersion = data["encVersion"] as? String
+        val senderEcdhPub = data["senderEcdhPublicKey"] as? String
         val createdAt = (data["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
         val expiresAt = (data["expiresAt"] as? Number)?.toLong()
             ?: (createdAt + AppConfig.RELAY_EXPIRY_MILLIS)
         val mediaObjectPath = (data["mediaObjectPath"] as? String)?.takeIf { it.isNotBlank() }
 
         // Already saved locally? Clean up relay doc and skip.
-        if (messageDao.getById(docId) != null) {
+        if (messageDao.getById(logicalId) != null) {
             runCatching { db.collection("relay").document(docId).delete().await() }
             return
         }
 
         val payload = runCatching {
-            val plain = cryptoManager.decryptFromPartner(ciphertext, docId.toByteArray(Charsets.UTF_8))
-            MessagePayload.fromJsonString(String(plain, Charsets.UTF_8))
+            val plainJson = if (encVersion == "ecdh-v1" && !senderEcdhPub.isNullOrBlank()) {
+                ecdhBridge.decrypt(ciphertext, senderEcdhPub, logicalId)
+            } else {
+                String(
+                    cryptoManager.decryptFromPartner(ciphertext, logicalId.toByteArray(Charsets.UTF_8)),
+                    Charsets.UTF_8
+                )
+            }
+            MessagePayload.fromJsonString(plainJson)
         }.getOrNull() ?: return
 
         val idToken = runCatching {
@@ -793,7 +841,7 @@ class ChatRepository(
         if (mediaObjectPath != null && idToken != null) {
             val download = storageClient.downloadEncryptedObject(mediaObjectPath, idToken)
             if (download.isSuccess) {
-                mediaStore.saveCiphertextBytes(docId, download.getOrThrow())
+                mediaStore.saveCiphertextBytes(logicalId, download.getOrThrow())
                 // Delete temporary encrypted object from Supabase Storage immediately after saving locally.
                 storageClient.deleteObject(mediaObjectPath, idToken)
             } else {
@@ -803,7 +851,7 @@ class ChatRepository(
         }
 
         val entity = MessageEntity(
-            id = docId,
+            id = logicalId,
             senderUid = senderUid,
             type = payload.type.name,
             timestamp = createdAt,
@@ -812,7 +860,7 @@ class ChatRepository(
             isDeleted = false,
             expiresAt = expiresAt,
             mediaObjectPath = mediaObjectPath,
-            encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), docId)
+            encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), logicalId)
         )
         messageDao.insertIgnore(entity)
 
@@ -827,7 +875,7 @@ class ChatRepository(
                     "id" to eventId,
                     "senderUid" to myUid,
                     "recipientUid" to senderUid,
-                    "messageId" to docId,
+                    "messageId" to logicalId,
                     "eventType" to "DELIVERED",
                     "createdAt" to now,
                     "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)

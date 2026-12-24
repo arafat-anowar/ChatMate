@@ -34,6 +34,8 @@ export interface PartnerPresence {
   displayName?: string;
   photoBase64?: string;
   publicKey?: string;
+  ecdhPublicKey?: string;
+  webEcdhPublicKey?: string;
 }
 
 export interface MyProfile {
