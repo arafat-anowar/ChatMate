@@ -32,6 +32,7 @@ import { SettingsModal } from './components/SettingsModal';
 
 export const App: React.FC = () => {
   const [uid, setUid] = useState<string | null>(null);
+  const [isDemoMode, setIsDemoMode] = useState(false);
   const [authReady, setAuthReady] = useState(!auth);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
@@ -372,11 +373,26 @@ export const App: React.FC = () => {
   const handleSendText = async (text: string) => {
     if (!uid) return;
     typingActiveRef.current = false;
-    setPresence(uid, true, false);
     const now = Date.now();
     const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
     const logicalId = crypto.randomUUID();
 
+    if (isDemoMode) {
+      const demoMsg: StoredMessage = {
+        id: logicalId,
+        senderUid: uid,
+        type: 'TEXT',
+        timestamp: now,
+        status: 'SEEN',
+        isDeleted: false,
+        expiresAt,
+        text,
+      };
+      setMessages((prev) => [...prev, demoMsg]);
+      return;
+    }
+
+    setPresence(uid, true, false);
     const msg: StoredMessage = {
       id: logicalId,
       senderUid: uid,
@@ -520,8 +536,107 @@ export const App: React.FC = () => {
     );
   }
 
+  const startDemoPreview = () => {
+    const now = Date.now();
+    const demoUid = 'demo-me';
+    const demoPartner = 'demo-partner';
+    setIsDemoMode(true);
+    setUid(demoUid);
+    setMyProfile({
+      uid: demoUid,
+      email: 'arafat@example.com',
+      displayName: 'Arafat',
+    });
+    setPartnerPresence({
+      online: true,
+      lastSeen: now,
+      typing: true,
+      typingAt: now,
+      displayName: 'My love',
+    });
+    setMessages([
+      {
+        id: 'd1',
+        senderUid: demoPartner,
+        type: 'TEXT',
+        timestamp: now - 3600_000 * 24,
+        status: 'DELIVERED',
+        isDeleted: false,
+        expiresAt: now,
+        text: 'Kal dekha hobe to?',
+      },
+      {
+        id: 'd2',
+        senderUid: demoUid,
+        type: 'TEXT',
+        timestamp: now - 3600_000 * 24 + 60_000,
+        status: 'SEEN',
+        isDeleted: false,
+        expiresAt: now,
+        text: 'Haan obosshoi! Ami chole ashbo ❤️',
+      },
+      {
+        id: 'd3',
+        senderUid: demoPartner,
+        type: 'TEXT',
+        timestamp: now - 240_000,
+        status: 'DELIVERED',
+        isDeleted: false,
+        expiresAt: now,
+        text: 'Khaiso?',
+      },
+      {
+        id: 'd4',
+        senderUid: demoPartner,
+        type: 'TEXT',
+        timestamp: now - 220_000,
+        status: 'DELIVERED',
+        isDeleted: false,
+        expiresAt: now,
+        text: 'Ami ektu pore call dibo tomake',
+      },
+      {
+        id: 'd5',
+        senderUid: demoUid,
+        type: 'TEXT',
+        timestamp: now - 120_000,
+        status: 'SEEN',
+        isDeleted: false,
+        expiresAt: now,
+        text: 'Haan, tumi khaiso?',
+      },
+      {
+        id: 'd6',
+        senderUid: demoUid,
+        type: 'TEXT',
+        timestamp: now - 105_000,
+        status: 'SEEN',
+        isDeleted: false,
+        expiresAt: now,
+        text: 'Accha call dio, ami free achi ✨',
+      },
+      {
+        id: 'd7',
+        senderUid: demoUid,
+        type: 'TEXT',
+        timestamp: now - 40_000,
+        status: 'DELIVERED',
+        isDeleted: false,
+        expiresAt: now,
+        text: 'Notun UI ta kemon lagche? 😍',
+      },
+    ]);
+  };
+
   if (!uid) {
-    return <LoginScreen onLogin={handleLogin} error={loginError} loading={loginLoading} />;
+    return (
+      <LoginScreen
+        onLogin={handleLogin}
+        onStartDemoPreview={import.meta.env.DEV ? startDemoPreview : undefined}
+        error={loginError}
+        loading={loginLoading}
+      />
+    );
   }
 
   if (isLocked && security.pinEnabled) {
@@ -651,10 +766,11 @@ export const App: React.FC = () => {
           }
         }}
         onSignOut={async () => {
-          if (auth) {
+          if (!isDemoMode && auth) {
             await setPresence(uid, false, false);
             await firebaseSignOut(auth);
           }
+          setIsDemoMode(false);
           setSettingsOpen(false);
           setUid(null);
         }}
@@ -665,15 +781,22 @@ export const App: React.FC = () => {
   return (
     <ChatView
       myUid={uid}
+      myProfile={myProfile}
       partnerName={partnerPresence.displayName || partnerNameFor(uid)}
       partnerPresence={partnerPresence}
       isOnline={isOnline}
+      isDemoMode={isDemoMode}
+      canLockNow={security.pinEnabled}
       messages={messages}
       onOpenSettings={() => {
         setStatusMessage(null);
         setSettingsOpen(true);
       }}
-      onDraftChange={handleDraftChange}
+      onLockNow={() => {
+        setIsLocked(true);
+        setLockEpoch((e) => e + 1);
+      }}
+      onDraftChange={isDemoMode ? () => undefined : handleDraftChange}
       onSendText={handleSendText}
       onDeleteMessage={handleDeleteMessage}
     />
