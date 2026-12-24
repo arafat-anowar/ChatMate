@@ -22,3 +22,8 @@ dependencyResolutionManagement {
 
 rootProject.name = "ChatMate"
 include(":app")
+include(":desktop")
+
+gradle.rootProject {
+    layout.buildDirectory.set(file("C:/ChatMateBuild/${project.name}/build"))
+}

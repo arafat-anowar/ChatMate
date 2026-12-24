@@ -8,12 +8,15 @@ import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import com.veylco.chatmate.data.ChatRepository
+import com.veylco.chatmate.data.InstagramImporter
+import com.veylco.chatmate.data.MyProfile
 import com.veylco.chatmate.data.PartnerPresence
 import com.veylco.chatmate.data.model.ChatMessage
 import com.veylco.chatmate.data.model.MessageType
 import com.veylco.chatmate.media.MediaProcessor
 import com.veylco.chatmate.media.VoiceRecorder
 import com.veylco.chatmate.security.AppLockManager
+import com.veylco.chatmate.security.SecuritySettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -42,7 +45,18 @@ data class ChatUiState(
     val safetyCodeDialogVisible: Boolean = false,
     val safetyCode: String? = null,
     val viewerMessage: ChatMessage? = null,
-    val viewerFile: File? = null
+    val viewerFile: File? = null,
+    val hasPendingImport: Boolean = false,
+    val isImporting: Boolean = false,
+    val importDone: Int = 0,
+    val importTotal: Int = 0,
+    val importStatus: String? = null
+)
+
+data class SettingsUiState(
+    val isBusy: Boolean = false,
+    val statusMessage: String? = null,
+    val isError: Boolean = false
 )
 
 class MainViewModel(
@@ -51,14 +65,34 @@ class MainViewModel(
     val lockManager: AppLockManager
 ) : ViewModel() {
 
+    private val app = appContext as com.veylco.chatmate.ChatMateApp
     private val voiceRecorder = VoiceRecorder(appContext)
+    private val securityPreferences = app.securityPreferences
+    private val backupManager = app.backupManager
+    private val instagramImporter = InstagramImporter(
+        context = appContext,
+        messageDao = app.database.messageDao(),
+        cryptoManager = app.cryptoManager,
+        mediaStore = repository.mediaStore
+    )
     private var recordingTimerJob: Job? = null
     private var typingStopJob: Job? = null
+    private var isTypingActive: Boolean = false
+    private var lastTypingSentAtMs: Long = 0L
 
     val currentUid: StateFlow<String?> = repository.currentUid
     val isLocked: StateFlow<Boolean> = lockManager.isLocked
+    val lockEpoch: StateFlow<Long> = lockManager.lockEpoch
     val isOnline: StateFlow<Boolean> = repository.isOnline
     val partnerPresence: StateFlow<PartnerPresence> = repository.partnerPresence
+    val myProfile: StateFlow<MyProfile> = repository.myProfile
+    val securitySettings: StateFlow<SecuritySettings> = securityPreferences.settings
+
+    private val _isSettingsOpen = MutableStateFlow(false)
+    val isSettingsOpen: StateFlow<Boolean> = _isSettingsOpen.asStateFlow()
+
+    private val _settingsState = MutableStateFlow(SettingsUiState())
+    val settingsState: StateFlow<SettingsUiState> = _settingsState.asStateFlow()
 
     private val _loginState = MutableStateFlow(LoginUiState())
     val loginState: StateFlow<LoginUiState> = _loginState.asStateFlow()
@@ -112,8 +146,8 @@ class MainViewModel(
             val result = repository.signIn(email, password)
             if (result.isSuccess) {
                 _loginState.value = LoginUiState(isLoading = false, error = null)
-                // Require fingerprint unlock immediately after signing in.
-                lockManager.lock()
+                // Apply lock if fingerprint or PIN is enabled.
+                lockManager.lockIfEnabled()
             } else {
                 _loginState.value = LoginUiState(
                     isLoading = false,
@@ -125,6 +159,7 @@ class MainViewModel(
 
     fun onUnlocked() {
         lockManager.unlock()
+        checkPendingImport()
         viewModelScope.launch {
             repository.refreshNetworkState()
             repository.expireAndRetryPending()
@@ -132,9 +167,237 @@ class MainViewModel(
         }
     }
 
+    fun verifyPinAndUnlock(pin: String): Boolean {
+        val valid = securityPreferences.verifyPin(pin)
+        if (valid) onUnlocked()
+        return valid
+    }
+
+    fun openSettings() {
+        _settingsState.value = SettingsUiState()
+        _isSettingsOpen.value = true
+    }
+
+    fun closeSettings() {
+        _isSettingsOpen.value = false
+    }
+
+    fun updateProfilePhotoBytes(jpegBytes: ByteArray) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Updating profile photo…")
+            val result = repository.updateMyProfilePhotoBytes(jpegBytes)
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = "Profile photo updated!")
+            } else {
+                SettingsUiState(statusMessage = result.exceptionOrNull()?.message ?: "Failed to update photo.", isError = true)
+            }
+        }
+    }
+
+    fun updateProfilePhoto(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Updating profile photo…")
+            val result = repository.updateMyProfilePhoto(uri)
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = "Profile photo updated!")
+            } else {
+                SettingsUiState(statusMessage = result.exceptionOrNull()?.message ?: "Failed to update photo.", isError = true)
+            }
+        }
+    }
+
+    fun removeProfilePhoto() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Removing photo…")
+            val result = repository.removeMyProfilePhoto()
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = "Profile photo removed.")
+            } else {
+                SettingsUiState(statusMessage = result.exceptionOrNull()?.message ?: "Failed to remove photo.", isError = true)
+            }
+        }
+    }
+
+    fun updateDisplayName(name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Saving name…")
+            val result = repository.updateMyDisplayName(name)
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = "Name updated!")
+            } else {
+                SettingsUiState(statusMessage = result.exceptionOrNull()?.message ?: "Failed to update name.", isError = true)
+            }
+        }
+    }
+
+    fun changeEmail(currentPassword: String, newEmail: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Updating email…")
+            val result = repository.changeEmail(currentPassword, newEmail)
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = result.getOrThrow())
+            } else {
+                SettingsUiState(statusMessage = result.exceptionOrNull()?.message ?: "Email update failed.", isError = true)
+            }
+        }
+    }
+
+    fun changePassword(currentPassword: String, newPassword: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Changing password…")
+            val result = repository.changePassword(currentPassword, newPassword)
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = result.getOrThrow())
+            } else {
+                SettingsUiState(statusMessage = result.exceptionOrNull()?.message ?: "Password change failed.", isError = true)
+            }
+        }
+    }
+
+    fun toggleFingerprint(enabled: Boolean) {
+        securityPreferences.setFingerprintEnabled(enabled)
+        if (!securityPreferences.current.isAnyLockEnabled) lockManager.unlock()
+        _settingsState.value = SettingsUiState(
+            statusMessage = if (enabled) "Fingerprint lock enabled." else "Fingerprint lock turned off."
+        )
+    }
+
+    fun togglePin(enabled: Boolean) {
+        securityPreferences.setPinEnabled(enabled)
+        if (!securityPreferences.current.isAnyLockEnabled) lockManager.unlock()
+        _settingsState.value = SettingsUiState(
+            statusMessage = if (enabled) "App PIN lock enabled." else "App PIN lock turned off."
+        )
+    }
+
+    fun savePin(pin: String) {
+        runCatching { securityPreferences.saveNewPin(pin) }
+            .onSuccess {
+                _settingsState.value = SettingsUiState(
+                    statusMessage = "PIN saved! Keypad numbers shuffle randomly on every lock."
+                )
+            }
+            .onFailure {
+                _settingsState.value = SettingsUiState(
+                    statusMessage = it.message ?: "Could not save PIN.",
+                    isError = true
+                )
+            }
+    }
+
+    fun removePin() {
+        securityPreferences.clearPin()
+        if (!securityPreferences.current.isAnyLockEnabled) lockManager.unlock()
+        _settingsState.value = SettingsUiState(statusMessage = "App PIN removed.")
+    }
+
+    fun exportBackupToUri(targetUri: Uri, passphrase: String, includeMedia: Boolean) {
+        viewModelScope.launch {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Preparing encrypted backup…")
+            val result = backupManager.exportEncryptedBackup(
+                targetUri = targetUri,
+                passphrase = passphrase,
+                includeMedia = includeMedia,
+                onProgress = { msg ->
+                    _settingsState.value = SettingsUiState(isBusy = true, statusMessage = msg)
+                }
+            )
+            _settingsState.value = if (result.isSuccess) {
+                val info = result.getOrThrow()
+                SettingsUiState(
+                    statusMessage = "Encrypted backup saved (${info.messageCount} messages, ${info.mediaCount} media files)."
+                )
+            } else {
+                SettingsUiState(
+                    statusMessage = result.exceptionOrNull()?.message ?: "Backup failed.",
+                    isError = true
+                )
+            }
+        }
+    }
+
+    fun restoreBackupFromUri(sourceUri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Reading encrypted backup…")
+            val result = backupManager.restoreEncryptedBackup(
+                sourceUri = sourceUri,
+                passphrase = passphrase,
+                onProgress = { msg ->
+                    _settingsState.value = SettingsUiState(isBusy = true, statusMessage = msg)
+                }
+            )
+            _settingsState.value = if (result.isSuccess) {
+                val info = result.getOrThrow()
+                SettingsUiState(
+                    statusMessage = "Restored ${info.restoredMessages} messages & ${info.restoredMedia} media files!"
+                )
+            } else {
+                SettingsUiState(
+                    statusMessage = result.exceptionOrNull()?.message ?: "Restore failed.",
+                    isError = true
+                )
+            }
+        }
+    }
+
+    fun dismissSettingsStatus() {
+        _settingsState.value = _settingsState.value.copy(statusMessage = null, isError = false)
+    }
+
+    fun checkPendingImport() {
+        val pending = instagramImporter.hasPendingBundle()
+        _chatState.value = _chatState.value.copy(hasPendingImport = pending)
+    }
+
+    fun startInstagramImport() {
+        if (_chatState.value.isImporting) return
+        if (!instagramImporter.hasPendingBundle()) {
+            _chatState.value = _chatState.value.copy(
+                hasPendingImport = false,
+                bannerError = "No Instagram import bundle found on device."
+            )
+            return
+        }
+        viewModelScope.launch {
+            _chatState.value = _chatState.value.copy(
+                isImporting = true,
+                importDone = 0,
+                importTotal = 0,
+                importStatus = "Preparing import…",
+                bannerError = null
+            )
+            val result = instagramImporter.importPendingBundle { done, total ->
+                _chatState.value = _chatState.value.copy(
+                    importDone = done,
+                    importTotal = total,
+                    importStatus = "Encrypting & importing $done / $total"
+                )
+            }
+            if (result.isSuccess) {
+                val info = result.getOrThrow()
+                _chatState.value = _chatState.value.copy(
+                    isImporting = false,
+                    hasPendingImport = false,
+                    importStatus = "Imported ${info.importedCount} messages & ${info.mediaEncryptedCount} media files!"
+                )
+            } else {
+                _chatState.value = _chatState.value.copy(
+                    isImporting = false,
+                    bannerError = result.exceptionOrNull()?.message ?: "Import failed.",
+                    importStatus = null
+                )
+            }
+        }
+    }
+
+    fun dismissImportStatus() {
+        _chatState.value = _chatState.value.copy(importStatus = null)
+    }
+
     fun signOut() {
+        _isSettingsOpen.value = false
         repository.signOut()
-        lockManager.lock()
+        lockManager.lockIfEnabled()
         _loginState.value = LoginUiState()
         _chatState.value = ChatUiState()
     }
@@ -143,12 +406,19 @@ class MainViewModel(
         _chatState.value = _chatState.value.copy(draft = text, bannerError = null)
         typingStopJob?.cancel()
         if (text.isNotBlank()) {
-            repository.setPresence(online = true, typing = true)
+            val now = System.currentTimeMillis()
+            if (!isTypingActive || (now - lastTypingSentAtMs) > 2200L) {
+                isTypingActive = true
+                lastTypingSentAtMs = now
+                repository.setPresence(online = true, typing = true)
+            }
             typingStopJob = viewModelScope.launch {
-                delay(2500)
+                delay(3500)
+                isTypingActive = false
                 repository.setPresence(online = true, typing = false)
             }
-        } else {
+        } else if (isTypingActive) {
+            isTypingActive = false
             repository.setPresence(online = true, typing = false)
         }
     }
@@ -156,6 +426,8 @@ class MainViewModel(
     fun sendText() {
         val text = _chatState.value.draft
         if (text.isBlank()) return
+        typingStopJob?.cancel()
+        isTypingActive = false
         _chatState.value = _chatState.value.copy(draft = "")
         repository.setPresence(online = true, typing = false)
         viewModelScope.launch {

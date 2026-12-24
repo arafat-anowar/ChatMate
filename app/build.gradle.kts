@@ -52,6 +52,8 @@ android {
         )
         buildConfigField("String", "ALLOWED_UID_A", quoted(localProp("ALLOWED_UID_A")))
         buildConfigField("String", "ALLOWED_UID_B", quoted(localProp("ALLOWED_UID_B")))
+        buildConfigField("String", "USER_NAME_A", quoted(localProp("USER_NAME_A", "Partner")))
+        buildConfigField("String", "USER_NAME_B", quoted(localProp("USER_NAME_B", "Partner")))
     }
 
     val keystorePath = localProp("KEYSTORE_FILE")

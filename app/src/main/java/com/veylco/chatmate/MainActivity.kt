@@ -12,14 +12,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import androidx.core.net.toUri
 import androidx.fragment.app.FragmentActivity
 import androidx.paging.compose.collectAsLazyPagingItems
 import com.veylco.chatmate.config.AppConfig
@@ -29,7 +27,12 @@ import com.veylco.chatmate.ui.MainViewModel
 import com.veylco.chatmate.ui.screens.ChatScreen
 import com.veylco.chatmate.ui.screens.LockScreen
 import com.veylco.chatmate.ui.screens.LoginScreen
+import com.veylco.chatmate.ui.screens.ProfilePhotoCropDialog
+import com.veylco.chatmate.ui.screens.SettingsScreen
 import com.veylco.chatmate.ui.theme.ChatMateTheme
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : FragmentActivity() {
 
@@ -42,6 +45,10 @@ class MainActivity : FragmentActivity() {
 
     private var lockErrorMessage by mutableStateOf<String?>(null)
     private var pendingCameraUri: Uri? = null
+    private var pendingCropPhotoUri by mutableStateOf<Uri?>(null)
+    private var pendingBackupPassphrase: String? = null
+    private var pendingBackupIncludeMedia: Boolean = true
+    private var pendingRestorePassphrase: String? = null
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -92,6 +99,35 @@ class MainActivity : FragmentActivity() {
             }
         }
 
+    private val pickProfilePhotoLauncher =
+        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            app.lockManager.clearExternalFlowFlag()
+            if (uri != null) {
+                pendingCropPhotoUri = uri
+            }
+        }
+
+    private val createBackupLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            app.lockManager.clearExternalFlowFlag()
+            val pass = pendingBackupPassphrase
+            val includeMedia = pendingBackupIncludeMedia
+            pendingBackupPassphrase = null
+            if (uri != null && !pass.isNullOrBlank()) {
+                viewModel.exportBackupToUri(uri, pass, includeMedia)
+            }
+        }
+
+    private val restoreBackupLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            app.lockManager.clearExternalFlowFlag()
+            val pass = pendingRestorePassphrase
+            pendingRestorePassphrase = null
+            if (uri != null && !pass.isNullOrBlank()) {
+                viewModel.restoreBackupFromUri(uri, pass)
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -103,7 +139,7 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
 
         if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REQUIRE_LOCK, false) == true) {
-            app.lockManager.lock()
+            app.lockManager.lockIfEnabled()
         }
 
         requestNotificationPermissionIfNeeded()
@@ -112,6 +148,11 @@ class MainActivity : FragmentActivity() {
             ChatMateTheme {
                 val uid by viewModel.currentUid.collectAsState()
                 val isLocked by viewModel.isLocked.collectAsState()
+                val lockEpoch by viewModel.lockEpoch.collectAsState()
+                val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
+                val securitySettings by viewModel.securitySettings.collectAsState()
+                val settingsState by viewModel.settingsState.collectAsState()
+                val myProfile by viewModel.myProfile.collectAsState()
                 val loginState by viewModel.loginState.collectAsState()
                 val chatState by viewModel.chatState.collectAsState()
                 val partnerPresence by viewModel.partnerPresence.collectAsState()
@@ -129,15 +170,63 @@ class MainActivity : FragmentActivity() {
                         )
                     }
 
-                    isLocked -> {
+                    isLocked && securitySettings.isAnyLockEnabled -> {
                         LockScreen(
+                            lockEpoch = lockEpoch,
+                            fingerprintEnabled = securitySettings.fingerprintEnabled,
+                            pinEnabled = securitySettings.pinEnabled && securitySettings.hasPinSet,
+                            pinLength = securitySettings.pinLength,
                             errorMessage = lockErrorMessage,
-                            onRequestUnlock = { triggerBiometricUnlock() }
+                            onRequestFingerprint = { triggerBiometricUnlock() },
+                            onSubmitPin = { pin -> viewModel.verifyPinAndUnlock(pin) }
                         )
+                    }
+
+                    isSettingsOpen -> {
+                        SettingsScreen(
+                            myProfile = myProfile,
+                            securitySettings = securitySettings,
+                            uiState = settingsState,
+                            onBack = viewModel::closeSettings,
+                            onPickProfilePhoto = ::onProfilePhotoRequested,
+                            onRemoveProfilePhoto = viewModel::removeProfilePhoto,
+                            onUpdateDisplayName = viewModel::updateDisplayName,
+                            onChangeEmail = viewModel::changeEmail,
+                            onChangePassword = viewModel::changePassword,
+                            onToggleFingerprint = viewModel::toggleFingerprint,
+                            onTogglePin = viewModel::togglePin,
+                            onSavePin = viewModel::savePin,
+                            onRemovePin = viewModel::removePin,
+                            onOpenSafetyCode = {
+                                viewModel.closeSettings()
+                                viewModel.showSafetyCode()
+                            },
+                            onRequestBackup = ::onBackupRequested,
+                            onRequestRestore = ::onRestoreRequested,
+                            hasPendingImport = chatState.hasPendingImport,
+                            onImportInstagram = {
+                                viewModel.closeSettings()
+                                viewModel.startInstagramImport()
+                            },
+                            onDismissStatus = viewModel::dismissSettingsStatus,
+                            onSignOut = viewModel::signOut
+                        )
+
+                        pendingCropPhotoUri?.let { cropUri ->
+                            ProfilePhotoCropDialog(
+                                imageUri = cropUri,
+                                onDismiss = { pendingCropPhotoUri = null },
+                                onConfirmCropped = { jpegBytes ->
+                                    pendingCropPhotoUri = null
+                                    viewModel.updateProfilePhotoBytes(jpegBytes)
+                                }
+                            )
+                        }
                     }
 
                     else -> {
                         ChatScreen(
+                            partnerName = partnerPresence.displayName ?: AppConfig.partnerNameFor(uid.orEmpty()),
                             messages = pagedMessages,
                             uiState = chatState,
                             partnerPresence = partnerPresence,
@@ -150,17 +239,20 @@ class MainActivity : FragmentActivity() {
                             onStartRecording = ::onVoiceRecordRequested,
                             onStopAndSendRecording = viewModel::stopAndSendVoiceRecording,
                             onCancelRecording = viewModel::cancelVoiceRecording,
-                            onInstagramClick = ::openInstagramInCustomTab,
-                            onSafetyCodeClick = viewModel::showSafetyCode,
                             onDismissSafetyCode = viewModel::dismissSafetyCode,
-                            onSignOutClick = viewModel::signOut,
+                            onOpenSettingsClick = viewModel::openSettings,
                             onMessageMediaClick = viewModel::openMediaViewer,
                             onDismissMediaViewer = viewModel::closeMediaViewer,
                             onDecryptVoiceFile = viewModel::decryptVoiceFile,
                             onRetryMessage = viewModel::retryMessage,
                             onDeleteForBoth = viewModel::deleteMessageForBoth,
                             onDismissBannerError = viewModel::clearBannerError,
-                            onChatVisible = viewModel::markSeenNow
+                            onImportInstagramClick = viewModel::startInstagramImport,
+                            onDismissImportStatus = viewModel::dismissImportStatus,
+                            onChatVisible = {
+                                viewModel.checkPendingImport()
+                                viewModel.markSeenNow()
+                            }
                         )
                     }
                 }
@@ -171,7 +263,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(NotificationHelper.EXTRA_REQUIRE_LOCK, false)) {
-            app.lockManager.lock()
+            app.lockManager.lockIfEnabled()
         }
     }
 
@@ -241,6 +333,27 @@ class MainActivity : FragmentActivity() {
         pickDocumentLauncher.launch(arrayOf("*/*"))
     }
 
+    private fun onProfilePhotoRequested() {
+        app.lockManager.markLaunchingExternalFlow()
+        pickProfilePhotoLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
+    }
+
+    private fun onBackupRequested(passphrase: String, includeMedia: Boolean) {
+        pendingBackupPassphrase = passphrase
+        pendingBackupIncludeMedia = includeMedia
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        app.lockManager.markLaunchingExternalFlow()
+        createBackupLauncher.launch("ChatMate-Backup-$stamp.cmbak")
+    }
+
+    private fun onRestoreRequested(passphrase: String) {
+        pendingRestorePassphrase = passphrase
+        app.lockManager.markLaunchingExternalFlow()
+        restoreBackupLauncher.launch(arrayOf("*/*"))
+    }
+
     private fun onVoiceRecordRequested() {
         val granted = ContextCompat.checkSelfPermission(
             this,
@@ -252,12 +365,5 @@ class MainActivity : FragmentActivity() {
             app.lockManager.markLaunchingExternalFlow()
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
-    }
-
-    private fun openInstagramInCustomTab() {
-        val customTabsIntent = CustomTabsIntent.Builder()
-            .setShowTitle(true)
-            .build()
-        customTabsIntent.launchUrl(this, AppConfig.INSTAGRAM_URL.toUri())
     }
 }

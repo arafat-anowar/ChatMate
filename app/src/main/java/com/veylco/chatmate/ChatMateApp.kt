@@ -8,7 +8,9 @@ import com.veylco.chatmate.data.ChatRepository
 import com.veylco.chatmate.data.local.ChatMateDatabase
 import com.veylco.chatmate.security.AppLockManager
 import com.veylco.chatmate.security.CryptoManager
+import com.veylco.chatmate.security.EncryptedBackupManager
 import com.veylco.chatmate.security.EncryptedMediaStore
+import com.veylco.chatmate.security.SecurityPreferences
 import com.veylco.chatmate.service.NotificationHelper
 import com.veylco.chatmate.service.PendingMessageWorker
 
@@ -20,7 +22,11 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         private set
     lateinit var database: ChatMateDatabase
         private set
+    lateinit var securityPreferences: SecurityPreferences
+        private set
     lateinit var lockManager: AppLockManager
+        private set
+    lateinit var backupManager: EncryptedBackupManager
         private set
     lateinit var repository: ChatRepository
         private set
@@ -30,7 +36,15 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         cryptoManager = CryptoManager(this)
         mediaStore = EncryptedMediaStore(this, cryptoManager)
         database = ChatMateDatabase.getInstance(this, cryptoManager)
-        lockManager = AppLockManager(mediaStore)
+        securityPreferences = SecurityPreferences(this, cryptoManager)
+        lockManager = AppLockManager(mediaStore, securityPreferences)
+        backupManager = EncryptedBackupManager(
+            context = this,
+            messageDao = database.messageDao(),
+            cryptoManager = cryptoManager,
+            mediaStore = mediaStore,
+            securityPreferences = securityPreferences
+        )
         repository = ChatRepository(
             context = this,
             messageDao = database.messageDao(),
@@ -56,6 +70,7 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         repository.refreshNetworkState()
         if (repository.isLoggedIn()) {
             repository.setPresence(online = true, typing = false)
+            repository.syncFcmTokenIfNeeded()
         }
     }
 }

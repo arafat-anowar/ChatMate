@@ -136,10 +136,20 @@ Deno.serve(async (req: Request) => {
     });
 
     if (!fcmResp.ok) {
-      return new Response(JSON.stringify({ error: "FCM delivery failed", status: fcmResp.status }), {
-        status: 502,
-        headers: jsonHeaders,
-      });
+      let fcmErrorStatus = "UNKNOWN";
+      try {
+        const errBody = await fcmResp.json();
+        fcmErrorStatus = errBody?.error?.status ?? errBody?.error?.message ?? "UNKNOWN";
+      } catch {
+        // Ignore parse failure
+      }
+      return new Response(
+        JSON.stringify({ error: "FCM delivery failed", status: fcmResp.status, reason: fcmErrorStatus }),
+        {
+          status: 502,
+          headers: jsonHeaders,
+        }
+      );
     }
 
     return new Response(JSON.stringify({ ok: true }), {
@@ -156,7 +166,8 @@ Deno.serve(async (req: Request) => {
 
 async function getGoogleAccessToken(sa: ServiceAccount): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  const privateKey = await importPKCS8(sa.private_key, "RS256");
+  const normalizedKey = sa.private_key.replace(/\\n/g, "\n");
+  const privateKey = await importPKCS8(normalizedKey, "RS256");
   const assertion = await new SignJWT({
     scope:
       "https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore",

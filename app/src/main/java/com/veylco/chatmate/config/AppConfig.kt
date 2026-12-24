@@ -13,6 +13,8 @@ object AppConfig {
     val supabasePushFunctionUrl: String = BuildConfig.SUPABASE_PUSH_FUNCTION_URL
     val allowedUidA: String = BuildConfig.ALLOWED_UID_A
     val allowedUidB: String = BuildConfig.ALLOWED_UID_B
+    val userNameA: String = BuildConfig.USER_NAME_A.ifBlank { "Partner" }
+    val userNameB: String = BuildConfig.USER_NAME_B.ifBlank { "Partner" }
 
     const val MAX_MEDIA_BYTES: Long = 25L * 1024L * 1024L // 25 MB
     const val RELAY_EXPIRY_MILLIS: Long = 7L * 24L * 60L * 60L * 1000L // 7 days
@@ -46,5 +48,11 @@ object AppConfig {
         allowedUidA -> allowedUidB.takeIf { it.isNotBlank() }
         allowedUidB -> allowedUidA.takeIf { it.isNotBlank() }
         else -> null
+    }
+
+    fun partnerNameFor(myUid: String): String = when (myUid) {
+        allowedUidA -> userNameB
+        allowedUidB -> userNameA
+        else -> "Partner"
     }
 }

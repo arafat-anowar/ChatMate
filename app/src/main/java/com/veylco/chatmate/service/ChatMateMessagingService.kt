@@ -22,10 +22,11 @@ class ChatMateMessagingService : FirebaseMessagingService() {
         // Always show contentless notification, even in foreground.
         NotificationHelper.showContentlessMessageNotification(applicationContext)
 
-        // Opportunistically pull waiting encrypted messages from the Firestore relay.
+        // Opportunistically pull waiting encrypted messages from the Firestore relay
+        // without posting a duplicate notification (onMessageReceived already posted one).
         val app = applicationContext as? ChatMateApp ?: return
         serviceScope.launch {
-            runCatching { app.repository.syncOnceIfAuthenticated() }
+            runCatching { app.repository.syncOnceIfAuthenticated(showNotification = false) }
         }
     }
 

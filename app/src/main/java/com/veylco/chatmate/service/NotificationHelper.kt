@@ -7,13 +7,17 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.veylco.chatmate.MainActivity
 import com.veylco.chatmate.R
 import com.veylco.chatmate.config.AppConfig
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Displays a strictly contentless "New message" notification on lock screen, background,
@@ -22,8 +26,16 @@ import com.veylco.chatmate.config.AppConfig
  */
 object NotificationHelper {
 
+    private const val TAG = "ChatMateNotify"
+    private val notificationIdSeq = AtomicInteger((System.currentTimeMillis() and 0x3FFFFFFF).toInt())
+
     fun ensureChannel(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
         val channel = NotificationChannel(
             AppConfig.NOTIFICATION_CHANNEL_ID,
             context.getString(R.string.notification_channel_name),
@@ -32,6 +44,8 @@ object NotificationHelper {
             description = context.getString(R.string.notification_channel_description)
             lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             enableVibration(true)
+            enableLights(true)
+            setSound(soundUri, audioAttrs)
             setShowBadge(true)
         }
         manager.createNotificationChannel(channel)
@@ -45,7 +59,15 @@ object NotificationHelper {
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
+            if (!granted) {
+                Log.w(TAG, "POST_NOTIFICATIONS permission not granted")
+                return
+            }
+        }
+
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            Log.w(TAG, "Notifications are disabled for this app")
+            return
         }
 
         val intent = Intent(context, MainActivity::class.java).apply {
@@ -67,6 +89,7 @@ object NotificationHelper {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .setOnlyAlertOnce(false)
@@ -74,10 +97,12 @@ object NotificationHelper {
             .setShowWhen(true)
             .build()
 
-        // Use a unique timestamp-derived ID so every incoming message shows visibly even in foreground.
-        val notificationId = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
+        // Monotonic unique ID guarantees every incoming message alerts without colliding or replacing.
+        val notificationId = notificationIdSeq.incrementAndGet() and 0x7FFFFFFF
         runCatching {
             NotificationManagerCompat.from(context).notify(notificationId, notification)
+        }.onFailure {
+            Log.w(TAG, "Failed to post notification: ${it.javaClass.simpleName}")
         }
     }
 

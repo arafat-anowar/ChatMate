@@ -12,9 +12,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   does NOT trigger a re-lock when returning immediately to the activity.
  */
 class AppLockManager(
-    private val mediaStore: EncryptedMediaStore
+    private val mediaStore: EncryptedMediaStore,
+    private val securityPreferences: SecurityPreferences
 ) {
-    private val _isLocked = MutableStateFlow(true)
+    private val _isLocked = MutableStateFlow(securityPreferences.current.isAnyLockEnabled)
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
 
     private val _lockEpoch = MutableStateFlow(0L)
@@ -37,14 +38,24 @@ class AppLockManager(
         if (suppressNextLock.getAndSet(false)) {
             return
         }
+        if (!securityPreferences.current.isAnyLockEnabled) {
+            mediaStore.clearDecryptedCache()
+            return
+        }
         lock()
     }
 
-    fun lock() {
-        if (!_isLocked.value) {
-            _isLocked.value = true
-            _lockEpoch.value = _lockEpoch.value + 1L
+    fun lockIfEnabled() {
+        if (securityPreferences.current.isAnyLockEnabled) {
+            lock()
+        } else {
+            unlock()
         }
+    }
+
+    fun lock() {
+        _isLocked.value = true
+        _lockEpoch.value = _lockEpoch.value + 1L
         mediaStore.clearDecryptedCache()
     }
 

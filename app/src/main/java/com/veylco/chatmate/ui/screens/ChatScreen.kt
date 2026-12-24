@@ -4,6 +4,12 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.util.Base64
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -33,7 +39,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CameraAlt
@@ -41,21 +46,19 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,6 +105,7 @@ import java.util.Locale
 
 @Composable
 fun ChatScreen(
+    partnerName: String,
     messages: LazyPagingItems<ChatMessage>,
     uiState: ChatUiState,
     partnerPresence: PartnerPresence,
@@ -114,21 +118,20 @@ fun ChatScreen(
     onStartRecording: () -> Unit,
     onStopAndSendRecording: () -> Unit,
     onCancelRecording: () -> Unit,
-    onInstagramClick: () -> Unit,
-    onSafetyCodeClick: () -> Unit,
     onDismissSafetyCode: () -> Unit,
-    onSignOutClick: () -> Unit,
+    onOpenSettingsClick: () -> Unit,
     onMessageMediaClick: (ChatMessage) -> Unit,
     onDismissMediaViewer: () -> Unit,
     onDecryptVoiceFile: (ChatMessage) -> File?,
     onRetryMessage: (String) -> Unit,
     onDeleteForBoth: (String) -> Unit,
     onDismissBannerError: () -> Unit,
+    onImportInstagramClick: () -> Unit,
+    onDismissImportStatus: () -> Unit,
     onChatVisible: () -> Unit
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
-    var menuExpanded by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<ChatMessage?>(null) }
     var activeVoiceId by remember { mutableStateOf<String?>(null) }
 
@@ -151,6 +154,14 @@ fun ChatScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val partnerAvatarBitmap = remember(partnerPresence.photoBase64) {
+                partnerPresence.photoBase64?.let { b64 ->
+                    runCatching {
+                        val bytes = Base64.decode(b64, Base64.NO_WRAP)
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    }.getOrNull()
+                }
+            }
             Box(
                 modifier = Modifier
                     .size(44.dp)
@@ -158,19 +169,28 @@ fun ChatScreen(
                     .background(ChatMateColors.Accent),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.FavoriteBorder,
-                    contentDescription = null,
-                    tint = ChatMateColors.TextPrimary,
-                    modifier = Modifier.size(22.dp)
-                )
+                if (partnerAvatarBitmap != null) {
+                    Image(
+                        bitmap = partnerAvatarBitmap,
+                        contentDescription = partnerName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.FavoriteBorder,
+                        contentDescription = null,
+                        tint = ChatMateColors.TextPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = stringResource(R.string.partner_default_name),
+                    text = partnerName,
                     style = MaterialTheme.typography.titleMedium,
                     color = ChatMateColors.TextPrimary,
                     maxLines = 1,
@@ -194,72 +214,76 @@ fun ChatScreen(
                 )
             }
 
-            // "Instagram" button opening instagram.com in a Chrome Custom Tab (no WebView)
-            Row(
-                modifier = Modifier
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(ChatMateColors.Surface)
-                    .border(1.dp, ChatMateColors.Border, RoundedCornerShape(22.dp))
-                    .clickable(onClick = onInstagramClick)
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // Single clean Settings button (contains Safety Code, Import Instagram chat, Profile, Security, Backup & Sign out)
+            IconButton(
+                onClick = onOpenSettingsClick,
+                modifier = Modifier.size(44.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.OpenInBrowser,
-                    contentDescription = null,
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = "Settings",
                     tint = ChatMateColors.TextPrimary,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(23.dp)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = stringResource(R.string.instagram_label),
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = ChatMateColors.TextPrimary
-                )
-            }
-
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(44.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "Menu",
-                        tint = ChatMateColors.TextPrimary
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    modifier = Modifier.background(ChatMateColors.Surface)
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.safety_code_title), color = ChatMateColors.TextPrimary) },
-                        leadingIcon = {
-                            Icon(Icons.Filled.Security, contentDescription = null, tint = ChatMateColors.Accent)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onSafetyCodeClick()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Sign out", color = ChatMateColors.Danger) },
-                        leadingIcon = {
-                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, tint = ChatMateColors.Danger)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onSignOutClick()
-                        }
-                    )
-                }
             }
         }
 
         HorizontalDivider(color = ChatMateColors.ReceivedBubble, thickness = 1.dp)
+
+        // One-tap banner when an Instagram import bundle is waiting in app external files
+        if (uiState.hasPendingImport && !uiState.isImporting) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ChatMateColors.Accent.copy(alpha = 0.22f))
+                    .clickable(onClick = onImportInstagramClick)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Download,
+                    contentDescription = null,
+                    tint = ChatMateColors.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Instagram backup ready — tap to import & encrypt",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = ChatMateColors.TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Completed import banner
+        if (!uiState.isImporting && !uiState.importStatus.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ChatMateColors.Online.copy(alpha = 0.16f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = uiState.importStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ChatMateColors.Online,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismissImportStatus,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Dismiss",
+                        tint = ChatMateColors.Online,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
 
         // Offline indicator
         if (!isOnline) {
@@ -367,6 +391,15 @@ fun ChatScreen(
                             textAlign = TextAlign.Center
                         )
                     }
+                    if (partnerPresence.typing) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            TypingIndicatorBubble(partnerPhotoBase64 = partnerPresence.photoBase64)
+                        }
+                    }
                 }
 
                 else -> {
@@ -377,6 +410,15 @@ fun ChatScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
+                        // Live animated typing bubble (Instagram DM style) at bottom of chat
+                        if (partnerPresence.typing) {
+                            item(key = "partner_typing_indicator") {
+                                TypingIndicatorBubble(
+                                    partnerPhotoBase64 = partnerPresence.photoBase64
+                                )
+                            }
+                        }
+
                         items(
                             count = messages.itemCount,
                             key = { index -> messages.peek(index)?.id ?: "idx_$index" }
@@ -558,6 +600,49 @@ fun ChatScreen(
                     Text("Done", color = ChatMateColors.Accent)
                 }
             }
+        )
+    }
+
+    // Import progress dialog
+    if (uiState.isImporting) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = ChatMateColors.Surface,
+            title = { Text("Importing Instagram chat", color = ChatMateColors.TextPrimary) },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = uiState.importStatus ?: "Encrypting messages and media…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ChatMateColors.TextHint
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    if (uiState.importTotal > 0) {
+                        LinearProgressIndicator(
+                            progress = {
+                                (uiState.importDone.toFloat() / uiState.importTotal.toFloat())
+                                    .coerceIn(0f, 1f)
+                            },
+                            color = ChatMateColors.Accent,
+                            trackColor = ChatMateColors.Border,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = ChatMateColors.Accent,
+                            trackColor = ChatMateColors.Border,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Keep ChatMate open until done. Temp files are deleted automatically.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ChatMateColors.TextHint
+                    )
+                }
+            },
+            confirmButton = {}
         )
     }
 
@@ -1153,5 +1238,80 @@ private fun formatFileSize(bytes: Long): String {
         String.format(Locale.getDefault(), "%.1f MB", mb)
     } else {
         String.format(Locale.getDefault(), "%.0f KB", kb.coerceAtLeast(1.0))
+    }
+}
+
+@Composable
+private fun TypingIndicatorBubble(partnerPhotoBase64: String?) {
+    val transition = rememberInfiniteTransition(label = "typing_dots")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "typing_phase"
+    )
+    val avatarBitmap = remember(partnerPhotoBase64) {
+        partnerPhotoBase64?.let { b64 ->
+            runCatching {
+                val bytes = Base64.decode(b64, Base64.NO_WRAP)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .background(ChatMateColors.Accent),
+            contentAlignment = Alignment.Center
+        ) {
+            if (avatarBitmap != null) {
+                Image(
+                    bitmap = avatarBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.FavoriteBorder,
+                    contentDescription = null,
+                    tint = ChatMateColors.TextPrimary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(22.dp))
+                .background(ChatMateColors.ReceivedBubble)
+                .padding(horizontal = 16.dp, vertical = 13.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            repeat(3) { idx ->
+                val dist = kotlin.math.abs(phase - idx)
+                val alpha = (1f - (dist.coerceAtMost(1f) * 0.65f)).coerceIn(0.35f, 1f)
+                val sizeDp = (6.5f + (1f - dist.coerceAtMost(1f)) * 2f).dp
+                Box(
+                    modifier = Modifier
+                        .size(sizeDp)
+                        .clip(CircleShape)
+                        .background(ChatMateColors.TextPrimary.copy(alpha = alpha))
+                )
+            }
+        }
     }
 }

@@ -1,0 +1,50 @@
+export type MessageType = 'TEXT' | 'PHOTO' | 'VIDEO' | 'FILE' | 'VOICE';
+
+export type MessageStatus =
+  | 'PENDING'
+  | 'UPLOADING'
+  | 'SENT'
+  | 'DELIVERED'
+  | 'SEEN'
+  | 'FAILED'
+  | 'DELETED';
+
+export interface StoredMessage {
+  id: string;
+  senderUid: string;
+  type: MessageType;
+  timestamp: number;
+  status: MessageStatus;
+  isDeleted: boolean;
+  expiresAt: number;
+  text: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  durationMs?: number;
+  thumbnailBase64?: string;
+  mediaDataUrl?: string; // Stored locally in IndexedDB only when restored/sent on web
+}
+
+export interface PartnerPresence {
+  online: boolean;
+  lastSeen: number;
+  typing: boolean;
+  typingAt: number;
+  displayName?: string;
+  photoBase64?: string;
+  publicKey?: string;
+}
+
+export interface MyProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoBase64?: string;
+}
+
+export interface BackupMetadata {
+  lastBackupAt: number;
+  lastBackupSizeBytes: number;
+  lastBackupMessageCount: number;
+}

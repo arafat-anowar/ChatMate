@@ -1,8 +1,17 @@
 package com.veylco.chatmate.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.util.Base64
+import android.util.Log
+import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -22,6 +31,7 @@ import com.veylco.chatmate.security.EncryptedMediaStore
 import com.veylco.chatmate.service.NotificationHelper
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -46,7 +56,16 @@ data class PartnerPresence(
     val online: Boolean = false,
     val lastSeen: Long = 0L,
     val typing: Boolean = false,
-    val publicKeyBase64: String? = null
+    val publicKeyBase64: String? = null,
+    val displayName: String? = null,
+    val photoBase64: String? = null
+)
+
+data class MyProfile(
+    val uid: String = "",
+    val email: String = "",
+    val displayName: String = "",
+    val photoBase64: String? = null
 )
 
 class ChatRepository(
@@ -74,6 +93,9 @@ class ChatRepository(
 
     private val _partnerPresence = MutableStateFlow(PartnerPresence())
     val partnerPresence: StateFlow<PartnerPresence> = _partnerPresence.asStateFlow()
+
+    private val _myProfile = MutableStateFlow(loadCachedMyProfile())
+    val myProfile: StateFlow<MyProfile> = _myProfile.asStateFlow()
 
     private val _isOnline = MutableStateFlow(checkNetworkConnected())
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
@@ -118,9 +140,154 @@ class ChatRepository(
         mediaStore.clearDecryptedCache()
     }
 
+    private fun loadCachedMyProfile(): MyProfile {
+        val user = auth?.currentUser
+        val uid = user?.uid.orEmpty()
+        val fallbackName = when (uid) {
+            AppConfig.allowedUidA -> AppConfig.userNameA
+            AppConfig.allowedUidB -> AppConfig.userNameB
+            else -> ""
+        }
+        return MyProfile(
+            uid = uid,
+            email = user?.email.orEmpty(),
+            displayName = prefs.getString(KEY_MY_NAME, fallbackName).orEmpty().ifBlank { fallbackName },
+            photoBase64 = prefs.getString(KEY_MY_PHOTO, null)?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    suspend fun updateMyDisplayName(newName: String): Result<Unit> = runCatching {
+        val trimmed = newName.trim()
+        require(trimmed.isNotEmpty() && trimmed.length <= 40) {
+            "Name must be between 1 and 40 characters."
+        }
+        val uid = _currentUid.value ?: error("Not signed in.")
+        prefs.edit().putString(KEY_MY_NAME, trimmed).apply()
+        _myProfile.value = _myProfile.value.copy(displayName = trimmed)
+        val db = firestore ?: error("Firebase is not initialized.")
+        db.collection("users").document(uid)
+            .set(mapOf("displayName" to trimmed, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
+            .await()
+    }
+
+    suspend fun updateMyProfilePhotoBytes(jpegBytes: ByteArray): Result<Unit> = runCatching {
+        val uid = _currentUid.value ?: error("Not signed in.")
+        val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+
+        prefs.edit().putString(KEY_MY_PHOTO, base64).apply()
+        _myProfile.value = _myProfile.value.copy(photoBase64 = base64)
+        val db = firestore ?: error("Firebase is not initialized.")
+        db.collection("users").document(uid)
+            .set(mapOf("photoBase64" to base64, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
+            .await()
+    }
+
+    suspend fun updateMyProfilePhoto(uri: Uri): Result<Unit> = runCatching {
+        val uid = _currentUid.value ?: error("Not signed in.")
+        val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("Could not read selected image.")
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) {
+            sample *= 2
+        }
+        val decodedRaw = BitmapFactory.decodeByteArray(
+            raw,
+            0,
+            raw.size,
+            BitmapFactory.Options().apply { inSampleSize = sample }
+        ) ?: error("Invalid image file.")
+
+        val decoded = applyExifOrientation(decodedRaw, raw)
+        val size = minOf(decoded.width, decoded.height)
+        val x = (decoded.width - size) / 2
+        val y = (decoded.height - size) / 2
+        val square = Bitmap.createBitmap(decoded, x, y, size, size)
+        val scaled = Bitmap.createScaledBitmap(square, 256, 256, true)
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+        val base64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+
+        prefs.edit().putString(KEY_MY_PHOTO, base64).apply()
+        _myProfile.value = _myProfile.value.copy(photoBase64 = base64)
+        val db = firestore ?: error("Firebase is not initialized.")
+        db.collection("users").document(uid)
+            .set(mapOf("photoBase64" to base64, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
+            .await()
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, rawBytes: ByteArray): Bitmap {
+        val orientation = runCatching {
+            ByteArrayInputStream(rawBytes).use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    suspend fun removeMyProfilePhoto(): Result<Unit> = runCatching {
+        val uid = _currentUid.value ?: error("Not signed in.")
+        prefs.edit().remove(KEY_MY_PHOTO).apply()
+        _myProfile.value = _myProfile.value.copy(photoBase64 = null)
+        val db = firestore ?: error("Firebase is not initialized.")
+        db.collection("users").document(uid)
+            .set(mapOf("photoBase64" to "", "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
+            .await()
+    }
+
+    suspend fun changeEmail(currentPassword: String, newEmail: String): Result<String> = runCatching {
+        val trimmedEmail = newEmail.trim()
+        require(trimmedEmail.contains("@") && trimmedEmail.contains(".")) {
+            "Enter a valid email address."
+        }
+        require(currentPassword.isNotBlank()) { "Enter your current password." }
+        val user = auth?.currentUser ?: error("Not signed in.")
+        val currentEmail = user.email ?: error("Current account has no email.")
+        val credential = EmailAuthProvider.getCredential(currentEmail, currentPassword)
+        user.reauthenticate(credential).await()
+        user.verifyBeforeUpdateEmail(trimmedEmail).await()
+        _myProfile.value = _myProfile.value.copy(email = user.email.orEmpty())
+        "Verification email sent to $trimmedEmail. Open it to finish changing your email."
+    }
+
+    suspend fun changePassword(currentPassword: String, newPassword: String): Result<String> = runCatching {
+        require(currentPassword.isNotBlank()) { "Enter your current password." }
+        require(newPassword.length >= 6) { "New password must be at least 6 characters." }
+        val user = auth?.currentUser ?: error("Not signed in.")
+        val currentEmail = user.email ?: error("Current account has no email.")
+        val credential = EmailAuthProvider.getCredential(currentEmail, currentPassword)
+        user.reauthenticate(credential).await()
+        user.updatePassword(newPassword).await()
+        "Password updated successfully."
+    }
+
     suspend fun publishDeviceProfileAndStartSync() {
         val uid = _currentUid.value ?: return
         val db = firestore ?: return
+        _myProfile.value = loadCachedMyProfile()
         val myPubKey = cryptoManager.exportPublicKeyBase64()
         prefs.edit().putString(KEY_MY_PUBKEY, myPubKey).apply()
 
@@ -131,9 +298,21 @@ class ChatRepository(
             put("lastSeen", System.currentTimeMillis())
             put("typing", false)
             put("updatedAt", System.currentTimeMillis())
+            if (_myProfile.value.displayName.isNotBlank()) {
+                put("displayName", _myProfile.value.displayName)
+            }
             if (!token.isNullOrBlank()) put("fcmToken", token)
         }
         runCatching { db.collection("users").document(uid).set(data, SetOptions.merge()).await() }
+        // Fetch own profile fields from Firestore (in case user updated name/photo on reinstall)
+        runCatching {
+            val snap = db.collection("users").document(uid).get().await()
+            val remoteName = snap.getString("displayName")?.takeIf { it.isNotBlank() }
+            val remotePhoto = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
+            if (remoteName != null) prefs.edit().putString(KEY_MY_NAME, remoteName).apply()
+            if (remotePhoto != null) prefs.edit().putString(KEY_MY_PHOTO, remotePhoto).apply()
+            _myProfile.value = loadCachedMyProfile()
+        }
         startListeners(uid)
         expireAndRetryPending()
     }
@@ -145,17 +324,36 @@ class ChatRepository(
             db.collection("users").document(uid)
                 .set(mapOf("fcmToken" to token, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
                 .await()
+        }.onFailure {
+            Log.w(TAG, "Failed to update FCM token: ${it.javaClass.simpleName}")
         }
     }
+
+    /** Refreshes the device FCM token into Firestore whenever the app comes online/foreground. */
+    fun syncFcmTokenIfNeeded() {
+        if (!isLoggedIn()) return
+        scope.launch {
+            val token = runCatching { Firebase.messaging.token.await() }.getOrNull()
+            if (!token.isNullOrBlank()) {
+                updateFcmToken(token)
+            } else {
+                Log.w(TAG, "FCM token unavailable")
+            }
+        }
+    }
+
+    private var typingExpiryJob: kotlinx.coroutines.Job? = null
 
     fun setPresence(online: Boolean, typing: Boolean = false) {
         val uid = _currentUid.value ?: return
         val db = firestore ?: return
+        val now = System.currentTimeMillis()
         val updates = mapOf(
             "online" to online,
             "typing" to typing,
-            "lastSeen" to System.currentTimeMillis(),
-            "updatedAt" to System.currentTimeMillis()
+            "typingAt" to (if (typing) now else 0L),
+            "lastSeen" to now,
+            "updatedAt" to now
         )
         scope.launch {
             runCatching { db.collection("users").document(uid).set(updates, SetOptions.merge()).await() }
@@ -399,7 +597,7 @@ class ChatRepository(
         }
     }
 
-    suspend fun syncOnceIfAuthenticated() {
+    suspend fun syncOnceIfAuthenticated(showNotification: Boolean = true) {
         val uid = auth?.currentUser?.uid ?: return
         if (!AppConfig.isAllowedUser(uid)) return
         _currentUid.value = uid
@@ -411,7 +609,7 @@ class ChatRepository(
                 .await()
         }.getOrNull()
         relayDocs?.documents?.forEach { doc ->
-            handleIncomingRelayDoc(uid, doc.id, doc.data ?: return@forEach)
+            handleIncomingRelayDoc(uid, doc.id, doc.data ?: return@forEach, showNotification)
         }
     }
 
@@ -428,11 +626,26 @@ class ChatRepository(
                         if (!pubKey.isNullOrBlank()) {
                             prefs.edit().putString(KEY_PARTNER_PUBKEY, pubKey).apply()
                         }
+                        val rawTyping = snap.getBoolean("typing") ?: false
+                        val typingAt = snap.getLong("typingAt") ?: 0L
+                        val now = System.currentTimeMillis()
+                        val isFreshTyping = rawTyping && (typingAt == 0L || (now - typingAt) < 12_000L)
+
+                        typingExpiryJob?.cancel()
+                        if (isFreshTyping) {
+                            typingExpiryJob = scope.launch {
+                                kotlinx.coroutines.delay(10_000L)
+                                _partnerPresence.value = _partnerPresence.value.copy(typing = false)
+                            }
+                        }
+
                         _partnerPresence.value = PartnerPresence(
                             online = snap.getBoolean("online") ?: false,
                             lastSeen = snap.getLong("lastSeen") ?: 0L,
-                            typing = snap.getBoolean("typing") ?: false,
-                            publicKeyBase64 = pubKey ?: prefs.getString(KEY_PARTNER_PUBKEY, null)
+                            typing = isFreshTyping,
+                            publicKeyBase64 = pubKey ?: prefs.getString(KEY_PARTNER_PUBKEY, null),
+                            displayName = snap.getString("displayName")?.takeIf { it.isNotBlank() },
+                            photoBase64 = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
                         )
                     }
                 }
@@ -542,13 +755,16 @@ class ChatRepository(
         messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
 
         // 3. Trigger contentless high-priority FCM push via Supabase Edge Function.
-        pushClient.notifyNewMessage(idToken, partnerUid)
+        pushClient.notifyNewMessage(idToken, partnerUid).onFailure { err ->
+            Log.w(TAG, err.message ?: "Push trigger failed")
+        }
     }
 
     private suspend fun handleIncomingRelayDoc(
         myUid: String,
         docId: String,
-        data: Map<String, Any>
+        data: Map<String, Any>,
+        showNotification: Boolean = true
     ) {
         val db = firestore ?: return
         val senderUid = data["senderUid"] as? String ?: return
@@ -620,7 +836,9 @@ class ChatRepository(
         }
 
         // Always show contentless "New message" notification, even while chat screen is open.
-        NotificationHelper.showContentlessMessageNotification(context)
+        if (showNotification) {
+            NotificationHelper.showContentlessMessageNotification(context)
+        }
     }
 
     private suspend fun handleIncomingEventDoc(eventId: String, data: Map<String, Any>) {
@@ -648,7 +866,10 @@ class ChatRepository(
     }
 
     companion object {
+        private const val TAG = "ChatMatePush"
         private const val KEY_MY_PUBKEY = "my_pubkey_b64"
         private const val KEY_PARTNER_PUBKEY = "partner_pubkey_b64"
+        private const val KEY_MY_NAME = "my_display_name"
+        private const val KEY_MY_PHOTO = "my_photo_b64"
     }
 }
