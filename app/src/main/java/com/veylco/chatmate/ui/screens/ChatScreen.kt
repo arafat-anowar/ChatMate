@@ -803,7 +803,11 @@ fun ChatScreen(
                                 isSameDay(msg.timestamp, newer.timestamp) &&
                                 abs(newer.timestamp - msg.timestamp) < 120_000L
 
-                            Column(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .animateItem()
+                            ) {
                                 if (showDateSeparator) {
                                     Box(
                                         modifier = Modifier
@@ -1114,14 +1118,19 @@ fun ChatScreen(
                                 )
                             }
                         }
-                        if (showMoreEmojis) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                extraReactions.forEach { emoji ->
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showMoreEmojis,
+                            enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
+                            exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
+                        ) {
+                            Column {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    extraReactions.forEach { emoji ->
                                     val selected = reactions[candidate.id] == emoji
                                     Box(
                                         modifier = Modifier
@@ -1138,6 +1147,7 @@ fun ChatScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(text = emoji, fontSize = 22.sp)
+                                    }
                                     }
                                 }
                             }

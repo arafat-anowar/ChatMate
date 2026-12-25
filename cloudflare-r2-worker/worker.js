@@ -381,6 +381,21 @@ export default {
         return jsonResp({ ok: true }, 200, cors);
       }
 
+async function purgeUnreferencedMedia(db, env, paths) {
+  if (!env.MEDIA_BUCKET || !paths || paths.length === 0) return;
+  const unique = Array.from(new Set(paths.map((p) => String(p || '').trim()).filter((p) => p && /^[A-Za-z0-9_-]{10,64}\/[A-Za-z0-9._-]{1,128}$/.test(p) && !p.includes('..'))));
+  for (const mediaPath of unique) {
+    try {
+      const row = await db.prepare('SELECT COUNT(*) AS cnt FROM relay WHERE media_object_path = ?').bind(mediaPath).first();
+      if (Number(row?.cnt || 0) === 0) {
+        await env.MEDIA_BUCKET.delete(mediaPath);
+      }
+    } catch {
+      // Best effort cleanup; never break message ACK
+    }
+  }
+}
+
       // POST /api/relay/send (fan-out E2EE envelopes to partner + own linked devices)
       if (url.pathname === '/api/relay/send' && request.method === 'POST') {
         let body;
@@ -389,6 +404,8 @@ export default {
         if (items.length === 0 || items.length > 16) {
           return jsonResp({ error: 'envelopes must contain 1..16 items' }, 400, cors);
         }
+        const expiredMediaRes = await db.prepare("SELECT DISTINCT media_object_path FROM relay WHERE expires_at < ? AND media_object_path != ''").bind(now).all();
+        const expiredMediaPaths = (expiredMediaRes.results || []).map((r) => r.media_object_path);
         const stmts = [db.prepare('DELETE FROM relay WHERE expires_at < ?').bind(now)];
         for (const e of items) {
           const id = String(e.id || '').trim();
@@ -424,6 +441,7 @@ export default {
           return jsonResp({ error: 'No valid relay envelopes' }, 400, cors);
         }
         await db.batch(stmts);
+        if (expiredMediaPaths.length > 0) await purgeUnreferencedMedia(db, env, expiredMediaPaths);
         return jsonResp({ ok: true, queued: stmts.length - 1 }, 200, cors);
       }
 
@@ -457,18 +475,30 @@ export default {
         return jsonResp({ ok: true, envelopes: rows, serverTime: now }, 200, cors);
       }
 
-      // POST /api/relay/ack (DELETE delivered envelopes immediately — zero cloud history!)
+      // POST /api/relay/ack (DELETE delivered envelopes AND unreferenced R2 media immediately — ZERO cloud storage!)
       if (url.pathname === '/api/relay/ack' && request.method === 'POST') {
         let body;
         try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
         const ids = Array.isArray(body.ids) ? body.ids.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 160).slice(0, 200) : [];
+        let mediaPaths = [];
         if (ids.length > 0) {
+          const mediaRows = await Promise.all(
+            ids.map((id) =>
+              db.prepare("SELECT media_object_path FROM relay WHERE id = ? AND recipient_uid = ? AND media_object_path != ''")
+                .bind(id, callerUid)
+                .first()
+            )
+          );
+          mediaPaths = mediaRows.map((r) => r?.media_object_path).filter(Boolean);
           const stmts = ids.map((id) =>
             db.prepare('DELETE FROM relay WHERE id = ? AND recipient_uid = ?').bind(id, callerUid)
           );
           await db.batch(stmts);
+          if (mediaPaths.length > 0) {
+            await purgeUnreferencedMedia(db, env, mediaPaths);
+          }
         }
-        return jsonResp({ ok: true, deleted: ids.length }, 200, cors);
+        return jsonResp({ ok: true, deleted: ids.length, deletedMedia: mediaPaths.length }, 200, cors);
       }
 
       // POST /api/events/send (ephemeral DELIVERED / SEEN / DELETE receipts)
@@ -532,6 +562,74 @@ export default {
           };
         });
         return jsonResp({ ok: true, events: rows, serverTime: now }, 200, cors);
+      }
+
+      // GET /api/poll?deviceId=<id> (3-in-1 combined endpoint: relay + events + partner presence in 1 Worker request!)
+      if (url.pathname === '/api/poll' && request.method === 'GET') {
+        const deviceId = String(url.searchParams.get('deviceId') || '').trim();
+        if (!/^[A-Za-z0-9:_-]{3,48}$/.test(deviceId)) {
+          return jsonResp({ error: 'Invalid deviceId' }, 400, cors);
+        }
+        const pUid = getPartnerUid(callerUid, env);
+        const [relayRes, eventsRes, pRow, sRow] = await Promise.all([
+          db.prepare(
+            `SELECT id, logical_id, sender_uid, recipient_uid, target_device_id, is_self_sync, type, sender_pub_key, ciphertext, media_object_path, created_at, expires_at
+             FROM relay
+             WHERE recipient_uid = ? AND target_device_id = ? AND expires_at >= ?
+             ORDER BY created_at ASC
+             LIMIT 200`
+          ).bind(callerUid, deviceId, now).all(),
+          db.prepare(
+            `SELECT id, sender_uid, recipient_uid, target_device_id, event_type, message_ids, is_self_sync, created_at
+             FROM events
+             WHERE recipient_uid = ? AND target_device_id = ? AND expires_at >= ?
+             ORDER BY created_at ASC
+             LIMIT 200`
+          ).bind(callerUid, deviceId, now).all(),
+          pUid ? db.prepare('SELECT online, last_seen, typing, typing_at, display_name, photo_base64 FROM presence WHERE uid = ?').bind(pUid).first() : Promise.resolve(null),
+          db.prepare('SELECT display_name, photo_base64 FROM presence WHERE uid = ?').bind(callerUid).first(),
+        ]);
+        const envelopes = (relayRes.results || []).map((r) => ({
+          id: r.id,
+          logicalId: r.logical_id,
+          senderUid: r.sender_uid,
+          recipientUid: r.recipient_uid,
+          targetDeviceId: r.target_device_id,
+          isSelfSync: Boolean(r.is_self_sync),
+          type: r.type,
+          senderPubKey: r.sender_pub_key,
+          ciphertext: r.ciphertext,
+          mediaObjectPath: r.media_object_path || '',
+          createdAt: Number(r.created_at || 0),
+          expiresAt: Number(r.expires_at || 0),
+        }));
+        const events = (eventsRes.results || []).map((r) => {
+          let messageIds = [];
+          try { messageIds = JSON.parse(r.message_ids || '[]'); } catch { messageIds = []; }
+          return {
+            id: r.id,
+            senderUid: r.sender_uid,
+            recipientUid: r.recipient_uid,
+            targetDeviceId: r.target_device_id,
+            eventType: r.event_type,
+            messageIds,
+            isSelfSync: Boolean(r.is_self_sync),
+            createdAt: Number(r.created_at || 0),
+          };
+        });
+        const partner = pRow ? {
+          online: Boolean(pRow.online) && (now - Number(pRow.last_seen || 0)) < 180_000,
+          lastSeen: Number(pRow.last_seen || 0),
+          typing: Boolean(pRow.typing) && (now - Number(pRow.typing_at || 0)) < 10_000,
+          typingAt: Number(pRow.typing_at || 0),
+          displayName: pRow.display_name || undefined,
+          photoBase64: pRow.photo_base64 || undefined,
+        } : null;
+        const self = sRow ? {
+          displayName: sRow.display_name || undefined,
+          photoBase64: sRow.photo_base64 || undefined,
+        } : null;
+        return jsonResp({ ok: true, envelopes, events, partner, self, serverTime: now }, 200, cors);
       }
 
       // POST /api/events/ack (DELETE processed events immediately)
@@ -697,7 +795,7 @@ export default {
         const nextTyping = typing !== null ? typing : (existing?.typing ?? 0);
         const nextTypingAt = typing === 1 ? now : (typing === 0 ? 0 : (existing?.typing_at ?? 0));
         const nextName = typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 48) : (existing?.display_name ?? null);
-        const nextPhoto = typeof body.photoBase64 === 'string' && body.photoBase64.length < 150000 ? body.photoBase64 : (existing?.photo_base64 ?? null);
+        const nextPhoto = typeof body.photoBase64 === 'string' && body.photoBase64.length < 250000 ? body.photoBase64 : (existing?.photo_base64 ?? null);
 
         await db.prepare(
           `INSERT INTO presence (uid, online, last_seen, typing, typing_at, display_name, photo_base64, updated_at)

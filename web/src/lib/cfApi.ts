@@ -294,6 +294,19 @@ export async function cfAckRelayEvents(ids: string[], idToken: string): Promise<
   });
 }
 
+export async function cfPollAll(
+  deviceId: string,
+  idToken: string
+): Promise<{
+  envelopes: CfRelayEnvelope[];
+  events: CfRelayEvent[];
+  partner: CfPartnerPresence | null;
+  self: { displayName?: string; photoBase64?: string } | null;
+  serverTime: number;
+}> {
+  return cfFetch(`/api/poll?deviceId=${encodeURIComponent(deviceId)}`, idToken, { method: 'GET' });
+}
+
 export async function cfGetPresence(
   idToken: string
 ): Promise<{ partner: CfPartnerPresence | null; serverTime: number }> {

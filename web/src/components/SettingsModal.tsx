@@ -152,18 +152,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: 'all', label: 'All' },
-    { id: 'status', label: 'Status' },
     { id: 'profile', label: 'Profile' },
     { id: 'backup', label: 'Sync' },
   ];
 
-  const showStatusSection = tab === 'all' || tab === 'status';
   const showProfileSection = tab === 'all' || tab === 'profile';
   const showBackupSection = tab === 'all' || tab === 'backup';
-
-  useEffect(() => {
-    void onRunDiagnostics();
-  }, []);
 
   return (
     <div className="workspace-root" style={{ justifyContent: 'center' }}>
@@ -266,113 +260,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             gap: '14px',
           }}
         >
-          {showStatusSection && (
-            <>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: '4px', flexShrink: 0 }}>
-                {sectionLabel('CONNECTION & SYNC STATUS')}
-                <button
-                  type="button"
-                  disabled={checkingDiagnostics}
-                  onClick={() => void onRunDiagnostics()}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '5px',
-                    fontSize: '12px',
-                    fontWeight: 500,
-                    color: 'var(--accent-bright)',
-                    padding: '4px 10px',
-                    borderRadius: '999px',
-                    background: 'rgba(82,79,226,0.14)',
-                    border: '1px solid rgba(112,107,245,0.28)',
-                  }}
-                >
-                  <RefreshCw size={12} className={checkingDiagnostics ? 'spin' : undefined} />
-                  {checkingDiagnostics ? 'Checking…' : 'Run check'}
-                </button>
-              </div>
-              <div style={cardStyle}>
-                {!syncDiagnostics ? (
-                  <div style={{ padding: '16px', fontSize: '13px', color: 'var(--hint)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <Activity size={16} /> Running diagnostics…
-                  </div>
-                ) : (
-                  <>
-                    {syncDiagnostics.items.map((item, idx) => {
-                      const dotColor =
-                        item.state === 'ok'
-                          ? '#3ddc84'
-                          : item.state === 'warn'
-                            ? '#f7c948'
-                            : '#ff5c5c';
-                      return (
-                        <React.Fragment key={item.label}>
-                          {idx > 0 && divider}
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '12px',
-                              padding: '12px 16px',
-                            }}
-                          >
-                            <span
-                              style={{
-                                width: '9px',
-                                height: '9px',
-                                borderRadius: '50%',
-                                background: dotColor,
-                                boxShadow: `0 0 8px ${dotColor}80`,
-                                flexShrink: 0,
-                              }}
-                            />
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--text)' }}>
-                                {item.label}
-                              </div>
-                              <div style={{ fontSize: '12px', color: 'var(--hint)', wordBreak: 'break-word' }}>
-                                {item.detail}
-                              </div>
-                            </div>
-                          </div>
-                        </React.Fragment>
-                      );
-                    })}
-                    {divider}
-                    <div
-                      style={{
-                        padding: '10px 16px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '10px',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => void onCleanOldDevices()}
-                        style={{
-                          fontSize: '12px',
-                          fontWeight: 500,
-                          color: 'var(--hint)',
-                          padding: '5px 10px',
-                          borderRadius: '999px',
-                          background: 'rgba(255,255,255,0.05)',
-                          border: '1px solid var(--border-subtle)',
-                        }}
-                      >
-                        Clean old devices
-                      </button>
-                      <span style={{ fontSize: '11px', color: 'var(--hint)' }}>
-                        Last checked {new Date(syncDiagnostics.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                      </span>
-                    </div>
-                  </>
-                )}
-              </div>
-            </>
-          )}
-
           {showProfileSection && (
             <>
               {sectionLabel('PROFILE')}
@@ -587,124 +474,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {showBackupSection && (
             <>
-              {sectionLabel('CLOUD HISTORY SYNC (OPTION B · E2EE FIRESTORE)')}
-              <div style={{ ...cardStyle, padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>
-                    {historySyncEnabled ? '🟢 Cloud Sync Active' : '⚪ Cloud Sync Off'}
-                  </span>
-                  {historySyncEnabled && (
-                    <button
-                      type="button"
-                      onClick={onDisableHistorySync}
-                      style={{ fontSize: '12px', color: 'var(--hint)' }}
-                    >
-                      Disable
-                    </button>
-                  )}
-                </div>
-                <div style={{ fontSize: '12px', lineHeight: '17px', color: 'var(--hint)' }}>
-                  Every text message is encrypted with your shared Sync Passphrase (AES-256-GCM) and stored permanently in Firestore (<code>~10–13 lakh</code> msgs free). Same passphrase works on both Android &amp; Web.
-                </div>
-
-                {!historySyncEnabled ? (
-                  <div style={{ display: 'flex', gap: '8px' }}>
-                    <input
-                      className="field-input"
-                      style={{ flex: 1, height: '40px' }}
-                      type="password"
-                      value={syncPassInput}
-                      onChange={(e) => setSyncPassInput(e.target.value)}
-                      placeholder="Shared Sync Passphrase (min 6)"
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ height: '40px', padding: '0 14px' }}
-                      disabled={syncBusy || syncPassInput.length < 6}
-                      onClick={async () => {
-                        setSyncBusy(true);
-                        try {
-                          await onEnableHistorySync(syncPassInput);
-                          setSyncPassInput('');
-                        } finally {
-                          setSyncBusy(false);
-                        }
-                      }}
-                    >
-                      {syncBusy ? '…' : 'Enable'}
-                    </button>
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    {r2Configured && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          style={{ height: '40px' }}
-                          disabled={syncBusy}
-                          onClick={async () => {
-                            setSyncBusy(true);
-                            setSyncProgress('Compressing archive…');
-                            try {
-                              await onArchiveToR2((label) => setSyncProgress(label));
-                            } finally {
-                              setSyncBusy(false);
-                              setSyncProgress(null);
-                            }
-                          }}
-                        >
-                          <CloudUpload size={15} /> {syncProgress || 'Archive all to Cloudflare R2 (1 write)'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          style={{ height: '40px' }}
-                          disabled={syncBusy}
-                          onClick={async () => {
-                            setSyncBusy(true);
-                            setSyncProgress('Checking R2 archive…');
-                            try {
-                              await onRestoreFromR2((label) => setSyncProgress(label));
-                            } finally {
-                              setSyncBusy(false);
-                              setSyncProgress(null);
-                            }
-                          }}
-                        >
-                          <CloudDownload size={15} /> Restore archive from Cloudflare R2
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ height: '40px' }}
-                      disabled={syncBusy}
-                      onClick={async () => {
-                        setSyncBusy(true);
-                        setSyncProgress('Preparing upload…');
-                        try {
-                          await onUploadLocalToHistory((done, total) =>
-                            setSyncProgress(`Syncing ${done} / ${total}…`)
-                          );
-                        } finally {
-                          setSyncBusy(false);
-                          setSyncProgress(null);
-                        }
-                      }}
-                    >
-                      <CloudUpload size={15} /> {syncProgress || 'Upload local messages to Firestore'}
-                    </button>
-                  </div>
-                )}
-              </div>
-
               {sectionLabel('IMPORT INSTAGRAM BACKUP FOLDER')}
               <div style={{ ...cardStyle, padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div style={{ fontSize: '12px', lineHeight: '17px', color: 'var(--hint)' }}>
-                  Select your Instagram export chat folder (contains <code>message_1.json</code>, etc.). Bangla text &amp; emojis are auto-decoded. With Cloudflare R2 + Cloud Sync active, the entire chat uploads as <b>1 encrypted compressed file (1 Firestore write)</b>!
+                  Select your Instagram export chat folder (contains <code>message_1.json</code>, etc.). Bangla text &amp; emojis are auto-decoded and stored locally in this browser (zero cloud history).
                 </div>
                 <input
                   ref={igFolderRef}
@@ -824,7 +597,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   type="button"
                   className="settings-row"
                   onClick={() => {
-                    if (window.confirm('Wipe local browser chat cache? Cloud-synced messages will stay safe in Firestore.')) {
+                    if (window.confirm('Wipe local browser chat cache? Messages on your phone stay safe.')) {
                       void onWipeLocalChats();
                     }
                   }}

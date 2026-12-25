@@ -53,6 +53,7 @@ import {
   cfGetDevices,
   cfGetMeta,
   cfGetPresence,
+  cfPollAll,
   cfPostPresence,
   cfPullRelayEnvelopes,
   cfPullRelayEvents,
@@ -111,17 +112,25 @@ export const App: React.FC = () => {
   const lastCfDevicesFetchRef = useRef(0);
 
   useEffect(() => {
-    if (!uid || isDemoMode) return;
+    if (!uid || isDemoMode || cfRelayReady) return;
     let active = true;
-    void Promise.all([checkCloudflareRelayReady(true), checkCloudflareD1Ready(true)]).then(
-      ([relayOk, d1Ok]) => {
-        if (!active) return;
-        setCfRelayReady(relayOk);
-        setCfD1Ready(d1Ok || relayOk);
-      }
-    );
-    return () => { active = false; };
-  }, [uid, isDemoMode]);
+    const probe = () => {
+      if (!active) return;
+      void Promise.all([checkCloudflareRelayReady(true), checkCloudflareD1Ready(true)]).then(
+        ([relayOk, d1Ok]) => {
+          if (!active) return;
+          if (relayOk) setCfRelayReady(true);
+          if (d1Ok || relayOk) setCfD1Ready(true);
+        }
+      );
+    };
+    probe();
+    const retry = window.setInterval(probe, 6000);
+    return () => {
+      active = false;
+      window.clearInterval(retry);
+    };
+  }, [uid, isDemoMode, cfRelayReady]);
 
   // WhatsApp-style Ephemeral E2EE Relay loop (NO passphrase, deleted from D1 immediately on ACK!)
   useEffect(() => {
@@ -130,32 +139,47 @@ export const App: React.FC = () => {
     const myDevId = `web:${getWebDeviceId()}`;
     const pUid = partnerUidFor(uid);
 
-    const registerOnce = async () => {
-      try {
-        const token = await auth?.currentUser?.getIdToken(false);
-        if (!token) return;
-        const identity = await getOrCreateWebEcdhIdentity();
-        await cfRegisterDevice(myDevId, 'web', identity.publicKeySpkiBase64, token);
-        const devs = await cfGetDevices(token);
-        if (!stopped) {
-          cfSelfDevicesRef.current = devs.self;
-          cfPartnerDevicesRef.current = devs.partner;
-          lastCfDevicesFetchRef.current = Date.now();
-        }
-      } catch {
-        // Retry softly on next poll
-      }
+    let deviceRegistered = false;
+    let lastRegisterMs = 0;
+    let lastActivityMs = Date.now();
+    let timerId: number | null = null;
+
+    const scheduleNext = () => {
+      if (stopped) return;
+      const idleMs = Date.now() - lastActivityMs;
+      const delay = idleMs < 30_000 ? 1500 : idleMs < 180_000 ? 4000 : 10_000;
+      timerId = window.setTimeout(() => void poll(), delay);
     };
-    void registerOnce();
+    cfWakePollRef.current = () => {
+      if (stopped || document.hidden) return;
+      lastActivityMs = Date.now();
+      if (timerId !== null) window.clearTimeout(timerId);
+      void poll();
+    };
 
     const poll = async () => {
-      if (stopped || document.hidden) return;
+      if (stopped) return;
+      if (document.hidden) {
+        scheduleNext();
+        return;
+      }
       try {
         const token = await auth?.currentUser?.getIdToken(false);
         if (!token) return;
         const now = Date.now();
 
-        if (now - lastCfDevicesFetchRef.current >= 30_000) {
+        if (!deviceRegistered || now - lastRegisterMs >= 1_800_000) {
+          try {
+            const identity = await getOrCreateWebEcdhIdentity();
+            await cfRegisterDevice(myDevId, 'web', identity.publicKeySpkiBase64, token);
+            deviceRegistered = true;
+            lastRegisterMs = now;
+          } catch {
+            // Retry on next tick
+          }
+        }
+
+        if (cfPartnerDevicesRef.current.length === 0 || now - lastCfDevicesFetchRef.current >= 1_800_000) {
           lastCfDevicesFetchRef.current = now;
           const devs = await cfGetDevices(token).catch(() => null);
           if (devs && !stopped) {
@@ -164,15 +188,16 @@ export const App: React.FC = () => {
           }
         }
 
-        // 1. Pull ephemeral E2EE relay envelopes & IMMEDIATELY delete from D1!
-        const relayRes = await cfPullRelayEnvelopes(myDevId, token);
+        // 3-in-1 combined request: relay + events + partner presence (cuts Worker requests by 67%!)
+        const pollRes = await cfPollAll(myDevId, token);
         if (stopped) return;
+        const relayRes = { envelopes: pollRes.envelopes };
+        if (relayRes.envelopes.length > 0) lastActivityMs = now;
         if (relayRes.envelopes.length > 0) {
           const ackIds: string[] = [];
           const toPut: StoredMessage[] = [];
           const deliveredIds: string[] = [];
           for (const env of relayRes.envelopes) {
-            ackIds.push(env.id);
             try {
               const plain = await decryptEcdhMessage(env.ciphertext, env.senderPubKey, env.logicalId);
               const payload = JSON.parse(plain) as {
@@ -188,6 +213,7 @@ export const App: React.FC = () => {
                 rt?: ReplyReference;
               };
               let mediaDataUrl: string | undefined;
+              let mediaFetchFailed = false;
               if (payload.mp && payload.mk) {
                 try {
                   const encBytes = await downloadEncryptedMedia(payload.mp, token);
@@ -206,9 +232,12 @@ export const App: React.FC = () => {
                     reader.readAsDataURL(blob);
                   });
                 } catch {
-                  // Keep thumbnail if transient fetch error
+                  // Do NOT ACK yet — retry download before Worker deletes media from R2!
+                  mediaFetchFailed = true;
                 }
               }
+              if (mediaFetchFailed) continue;
+              ackIds.push(env.id);
               const isMine = env.senderUid === uid || env.isSelfSync;
               if (!isMine) deliveredIds.push(env.logicalId);
               toPut.push({
@@ -230,7 +259,8 @@ export const App: React.FC = () => {
                 replyTo: payload.rt,
               });
             } catch {
-              // Skip unreadable envelope
+              // ACK unreadable envelope so it does not loop forever
+              ackIds.push(env.id);
             }
           }
           if (toPut.length > 0) {
@@ -257,9 +287,9 @@ export const App: React.FC = () => {
           }
         }
 
-        // 2. Pull ephemeral DELIVERED / SEEN / DELETE events & IMMEDIATELY delete from D1!
-        const evRes = await cfPullRelayEvents(myDevId, token);
+        const evRes = { events: pollRes.events };
         if (evRes.events.length > 0 && !stopped) {
+          lastActivityMs = now;
           const ackEvIds: string[] = [];
           const deliveredSet = new Set<string>();
           const seenSet = new Set<string>();
@@ -288,30 +318,50 @@ export const App: React.FC = () => {
           void cfAckRelayEvents(ackEvIds, token).catch(() => undefined);
         }
 
-        // 3. Presence: mostly GET (1 read), POST heartbeat at most once per 45s
-        const pRes = now - lastCfPresenceBeatRef.current >= 45_000
-          ? ((lastCfPresenceBeatRef.current = now), await cfPostPresence({ online: true }, token).catch(() => null))
-          : await cfGetPresence(token).catch(() => null);
-        if (pRes?.partner && !stopped) {
+        if (pollRes.self && !stopped) {
+          setMyProfile((prev) => ({
+            ...prev,
+            displayName: pollRes.self!.displayName || prev.displayName,
+            photoBase64: pollRes.self!.photoBase64 || prev.photoBase64,
+          }));
+        }
+        // Partner presence comes free inside /api/poll! Only POST heartbeat once per 2 min.
+        if (pollRes.partner && !stopped) {
+          if (pollRes.partner.typing) lastActivityMs = now;
           setPartnerPresence((prev) => ({
             ...prev,
-            online: pRes.partner!.online,
-            lastSeen: pRes.partner!.lastSeen || prev.lastSeen,
-            typing: pRes.partner!.typing,
-            typingAt: pRes.partner!.typingAt,
-            displayName: pRes.partner!.displayName || prev.displayName,
-            photoBase64: pRes.partner!.photoBase64 || prev.photoBase64,
+            online: pollRes.partner!.online,
+            lastSeen: pollRes.partner!.lastSeen || prev.lastSeen,
+            typing: pollRes.partner!.typing,
+            typingAt: pollRes.partner!.typingAt,
+            displayName: pollRes.partner!.displayName || prev.displayName,
+            photoBase64: pollRes.partner!.photoBase64 || prev.photoBase64,
           }));
+        }
+        if (now - lastCfPresenceBeatRef.current >= 120_000) {
+          lastCfPresenceBeatRef.current = now;
+          void cfPostPresence({ online: true }, token).catch(() => undefined);
         }
       } catch {
         // Retry softly on next tick
+      } finally {
+        scheduleNext();
       }
     };
+    const onVisWake = () => {
+      if (document.visibilityState === 'visible' && !stopped) {
+        lastActivityMs = Date.now();
+        if (timerId !== null) window.clearTimeout(timerId);
+        void poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisWake);
     void poll();
-    const timer = window.setInterval(() => void poll(), 2500);
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      cfWakePollRef.current = null;
+      document.removeEventListener('visibilitychange', onVisWake);
+      if (timerId !== null) window.clearTimeout(timerId);
     };
   }, [uid, cfRelayReady, isDemoMode]);
 
@@ -458,6 +508,7 @@ export const App: React.FC = () => {
   const lastOnlineSentRef = useRef(0);
   const lastOnlineValRef = useRef<boolean | null>(null);
   const lastCfPresenceBeatRef = useRef(0);
+  const cfWakePollRef = useRef<(() => void) | null>(null);
   const typingIdleTimerRef = useRef<number | null>(null);
   const partnerTypingClearTimerRef = useRef<number | null>(null);
   const inFlightPendingIdsRef = useRef<Set<string>>(new Set());
@@ -690,9 +741,9 @@ export const App: React.FC = () => {
     };
   }, [clearSensitiveSessionState]);
 
-  // Load own profile, publish Web ECDH public key & subscribe to partner presence/relay/events
+  // Legacy Firestore listener — skipped completely once Cloudflare D1 ephemeral relay is active (0 Firestore reads/writes!)
   useEffect(() => {
-    if (!uid || !db) return;
+    if (!uid || !db || isDemoMode || cfRelayReady) return;
     const firestoreDb = db;
     setPresence(uid, true, false);
 
@@ -1047,12 +1098,13 @@ export const App: React.FC = () => {
         window.clearTimeout(partnerTypingClearTimerRef.current);
       }
     };
-  }, [uid, setPresence]);
+  }, [uid, setPresence, isDemoMode, cfRelayReady]);
 
   const handleDraftChange = (text: string) => {
     if (!uid) return;
     if (typingIdleTimerRef.current) window.clearTimeout(typingIdleTimerRef.current);
     if (text.trim()) {
+      cfWakePollRef.current?.();
       void setTypingOnly(uid, true);
       // Do NOT send a separate typing:false write — receiver auto-expires in 8s or clears on incoming message!
       typingIdleTimerRef.current = window.setTimeout(() => {
@@ -1909,13 +1961,6 @@ export const App: React.FC = () => {
       return;
     }
 
-    if (cfD1Ready && !cfRelayReady && !historyKey) {
-      setRestorePromptDismissed(false);
-      setShowRestorePrompt(true);
-      reportSendError('Enter your Sync Passphrase to send & receive media via Cloudflare D1.');
-      return;
-    }
-
     const objectPath = `${uid}/${logicalId}.enc`;
     const localMsg: StoredMessage = {
       id: logicalId,
@@ -2175,6 +2220,7 @@ export const App: React.FC = () => {
           });
         }
         await cfSendRelayEnvelopes(envelopes, token);
+        cfWakePollRef.current?.();
         const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
         await putMessage(sentMsg);
         setMessages((prev) => prev.map((m) => (m.id === logicalId && m.status === 'PENDING' ? sentMsg : m)));
@@ -2184,10 +2230,10 @@ export const App: React.FC = () => {
       return;
     }
 
-    if (cfD1Ready && !cfRelayReady && !historyKey) {
-      setRestorePromptDismissed(false);
-      setShowRestorePrompt(true);
-      reportSendError('Enter your Sync Passphrase to send & receive via Cloudflare D1.');
+    const relayNow = cfRelayReady || (await checkCloudflareRelayReady(true));
+    if (relayNow && !cfRelayReady) setCfRelayReady(true);
+    if (!relayNow) {
+      reportSendError('Connecting to Cloudflare relay — try again in a second.');
       return;
     }
     try {
@@ -2490,7 +2536,6 @@ export const App: React.FC = () => {
     try {
       const items: SyncCheckItem[] = [];
       const now = Date.now();
-      const cutoff = now - 30 * 24 * 60 * 60 * 1000;
 
       items.push({
         label: 'Internet',
@@ -2508,82 +2553,33 @@ export const App: React.FC = () => {
         return;
       }
 
-      const signedIn = Boolean(uid && auth?.currentUser && db);
+      const signedIn = Boolean(uid && auth?.currentUser);
       items.push({
         label: 'Firebase Auth',
         state: signedIn ? 'ok' : 'error',
         detail: signedIn ? 'Signed in & authorized' : 'Not connected',
       });
 
-      const pUid = uid ? partnerUidFor(uid) : null;
-      if (db && uid && pUid) {
-        try {
-          const [selfSnap, partnerSnap] = await Promise.all([
-            getDoc(doc(db, 'users', uid)),
-            getDoc(doc(db, 'users', pUid)),
-          ]);
-
-          const pData = partnerSnap.exists() ? partnerSnap.data() : {};
-          const pAndroid = Boolean(pData.ecdhPublicKey || pData.publicKey);
-          const pWebMap = (pData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || {};
-          const pWebCount = Object.values(pWebMap).filter(
-            (v) => Boolean(v?.pubKey) && (!v?.updatedAt || Number(v.updatedAt) >= cutoff)
-          ).length;
-
-          items.push({
-            label: 'Partner Android Key',
-            state: pData.ecdhPublicKey ? 'ok' : pAndroid ? 'warn' : 'error',
-            detail: pData.ecdhPublicKey
-              ? 'Ready (Web ↔ Android)'
-              : pAndroid
-                ? 'Old app key only — update app'
-                : 'Missing — ask partner to open app',
-          });
-          items.push({
-            label: 'Partner Web Browsers',
-            state: pWebCount > 0 || pData.webEcdhPublicKey ? 'ok' : 'warn',
-            detail: pWebCount > 0 ? `${pWebCount} active device(s)` : pData.webEcdhPublicKey ? '1 legacy browser' : 'None yet',
-          });
-
-          const sData = selfSnap.exists() ? selfSnap.data() : {};
-          const sWebMap = (sData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || {};
-          const sWebCount = Object.values(sWebMap).filter(
-            (v) => Boolean(v?.pubKey) && (!v?.updatedAt || Number(v.updatedAt) >= cutoff)
-          ).length;
-          items.push({
-            label: 'Self-Sync Devices',
-            state: sData.ecdhPublicKey || sWebCount > 1 ? 'ok' : 'warn',
-            detail: `${sData.ecdhPublicKey ? 'Android OK' : 'No Android'} · ${sWebCount} Web`,
-          });
-        } catch (err) {
-          items.push({
-            label: 'Firestore Users',
-            state: 'error',
-            detail: err instanceof Error ? err.message : 'Read failed',
-          });
-        }
-
-        try {
-          await getDoc(doc(db, 'appConfig', 'update'));
-          items.push({
-            label: 'Firestore Rules (appConfig)',
-            state: 'ok',
-            detail: 'Readable (rules updated)',
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Read denied';
-          items.push({
-            label: 'Firestore Rules (appConfig)',
-            state: 'warn',
-            detail: msg.includes('permission') ? 'PERMISSION_DENIED — update rules' : msg,
-          });
-        }
-      }
+      items.push({
+        label: 'Cloudflare D1 Relay',
+        state: cfRelayReady ? 'ok' : 'warn',
+        detail: cfRelayReady
+          ? 'Active (E2EE · deleted immediately on delivery)'
+          : 'Connecting to Cloudflare Worker…',
+      });
 
       items.push({
-        label: isR2Configured() ? 'Media Storage (Cloudflare R2)' : 'Media Storage',
-        state: isSupabaseConfigured() ? 'ok' : 'warn',
-        detail: isSupabaseConfigured() ? getActiveStorageLabel() : 'Add VITE_R2_WORKER_URL or Supabase',
+        label: 'Linked Devices',
+        state: 'ok',
+        detail: `Partner: ${cfPartnerDevicesRef.current.length} · Own: ${cfSelfDevicesRef.current.length}`,
+      });
+
+      items.push({
+        label: 'Media Relay (Cloudflare R2)',
+        state: isR2Configured() ? 'ok' : 'warn',
+        detail: isR2Configured()
+          ? 'Active (E2EE · auto-deleted after receipt)'
+          : 'Add VITE_R2_WORKER_URL',
       });
 
       const pendingCount = messagesRef.current.filter(
@@ -2603,27 +2599,11 @@ export const App: React.FC = () => {
         });
       }
 
-      const q = getQuotaSnapshot();
-      items.push({
-        label: 'Cloudflare D1 Chat Sync',
-        state: cfRelayReady || cfD1Ready ? 'ok' : 'warn',
-        detail: cfRelayReady
-          ? 'WhatsApp Relay Mode (E2EE · 0 cloud history)'
-          : cfD1Ready
-            ? 'Active (5M reads · 100K writes/day FREE)'
-            : 'Using Firestore fallback (deploy updated worker.js)',
-      });
-      items.push({
-        label: q.isWarning ? 'Firestore Quota WARNING (≥70%)' : 'Firestore Quota (Today)',
-        state: q.isWarning ? 'error' : 'ok',
-        detail: q.summaryLine,
-      });
-
       setSyncDiagnostics({ checkedAt: now, items });
     } finally {
       setCheckingDiagnostics(false);
     }
-  }, [uid, isDemoMode, sendError, cfD1Ready]);
+  }, [uid, isDemoMode, sendError, cfRelayReady]);
 
   const cleanOldWebDevices = useCallback(async () => {
     if (!uid || !db || isDemoMode) return;
@@ -2914,9 +2894,10 @@ export const App: React.FC = () => {
           setStatusMessage(null);
         }}
         onSavePhoto={async (b64) => {
-          if (!db) return;
           try {
-            await setDoc(doc(db, 'users', uid), { photoBase64: b64, updatedAt: Date.now() }, { merge: true });
+            const token = await auth?.currentUser?.getIdToken(false);
+            if (!token) throw new Error('Not signed in.');
+            await cfPostPresence({ online: true, photoBase64: b64 }, token);
             setMyProfile((p) => ({ ...p, photoBase64: b64 }));
             showStatus('Profile photo updated!');
           } catch (e) {
@@ -2924,9 +2905,10 @@ export const App: React.FC = () => {
           }
         }}
         onRemovePhoto={async () => {
-          if (!db) return;
           try {
-            await setDoc(doc(db, 'users', uid), { photoBase64: '', updatedAt: Date.now() }, { merge: true });
+            const token = await auth?.currentUser?.getIdToken(false);
+            if (!token) throw new Error('Not signed in.');
+            await cfPostPresence({ online: true, photoBase64: '' }, token);
             setMyProfile((p) => ({ ...p, photoBase64: undefined }));
             showStatus('Profile photo removed.');
           } catch (e) {
@@ -2934,10 +2916,12 @@ export const App: React.FC = () => {
           }
         }}
         onUpdateName={async (name) => {
-          if (!db || !name.trim()) return;
+          if (!name.trim()) return;
           try {
             const trimmed = name.trim().slice(0, 40);
-            await setDoc(doc(db, 'users', uid), { displayName: trimmed, updatedAt: Date.now() }, { merge: true });
+            const token = await auth?.currentUser?.getIdToken(false);
+            if (!token) throw new Error('Not signed in.');
+            await cfPostPresence({ online: true, displayName: trimmed }, token);
             setMyProfile((p) => ({ ...p, displayName: trimmed }));
             showStatus('Name updated!');
           } catch (e) {

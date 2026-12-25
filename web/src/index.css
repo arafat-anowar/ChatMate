@@ -388,11 +388,16 @@ button:disabled {
   align-items: center;
   justify-content: center;
   color: var(--text-secondary);
+  transition: background-color 0.16s ease, color 0.16s ease, transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .icon-btn:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--text);
+}
+
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.91);
 }
 
 /* Pin keypad button */
@@ -444,11 +449,23 @@ button:disabled {
   transform: translateX(20px);
 }
 
+@keyframes msgPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 /* Message bubble hover action bar */
 .msg-row {
   display: flex;
   flex-direction: column;
   position: relative;
+  animation: msgPopIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .msg-actions {

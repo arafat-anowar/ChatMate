@@ -203,96 +203,14 @@ class ChatRepository(
         )
 
         val uid = _currentUid.value
-        val db = firestore
-        val signedIn = !uid.isNullOrBlank() && auth?.currentUser != null && db != null
+        val signedIn = !uid.isNullOrBlank() && auth?.currentUser != null
         items += SyncCheckItem(
             label = "Firebase Auth",
             state = if (signedIn) SyncCheckState.OK else SyncCheckState.ERROR,
             detail = if (signedIn) "Signed in & authorized" else "Not connected"
         )
 
-        if (signedIn && uid != null && db != null) {
-            val partnerUid = AppConfig.partnerUidFor(uid)
-            if (partnerUid != null) {
-                runCatching {
-                    val selfSnap = db.collection("users").document(uid).get().await()
-                    val partnerSnap = db.collection("users").document(partnerUid).get().await()
-
-                    val pPub = partnerSnap.getString("publicKey")?.takeIf { it.isNotBlank() }
-                    val pEcdh = partnerSnap.getString("ecdhPublicKey")?.takeIf { it.isNotBlank() }
-                    items += SyncCheckItem(
-                        label = "Partner Android Key",
-                        state = when {
-                            pPub != null && pEcdh != null -> SyncCheckState.OK
-                            pPub != null || pEcdh != null -> SyncCheckState.WARN
-                            else -> SyncCheckState.ERROR
-                        },
-                        detail = when {
-                            pPub != null && pEcdh != null -> "Ready (Android + Web bridge)"
-                            pPub != null -> "Android Tink ready"
-                            pEcdh != null -> "ECDH bridge only"
-                            else -> "Missing — ask partner to open app"
-                        }
-                    )
-
-                    val pWebRaw = partnerSnap.get("webDevices") as? Map<*, *>
-                    val pWebCount = pWebRaw?.values?.count { entry ->
-                        val info = entry as? Map<*, *> ?: return@count false
-                        val pub = info["pubKey"] as? String
-                        val upd = (info["updatedAt"] as? Number)?.toLong() ?: 0L
-                        !pub.isNullOrBlank() && (upd == 0L || upd >= cutoff)
-                    } ?: 0
-                    val hasLegacyWeb = !partnerSnap.getString("webEcdhPublicKey").isNullOrBlank()
-                    items += SyncCheckItem(
-                        label = "Partner Web Browsers",
-                        state = if (pWebCount > 0 || hasLegacyWeb) SyncCheckState.OK else SyncCheckState.WARN,
-                        detail = when {
-                            pWebCount > 0 -> "$pWebCount active device(s)"
-                            hasLegacyWeb -> "1 legacy browser"
-                            else -> "None yet"
-                        }
-                    )
-
-                    val sWebRaw = selfSnap.get("webDevices") as? Map<*, *>
-                    val sWebCount = sWebRaw?.values?.count { entry ->
-                        val info = entry as? Map<*, *> ?: return@count false
-                        val pub = info["pubKey"] as? String
-                        val upd = (info["updatedAt"] as? Number)?.toLong() ?: 0L
-                        !pub.isNullOrBlank() && (upd == 0L || upd >= cutoff)
-                    } ?: 0
-                    val sEcdh = !selfSnap.getString("ecdhPublicKey").isNullOrBlank()
-                    items += SyncCheckItem(
-                        label = "Self-Sync Devices",
-                        state = if (sEcdh && sWebCount > 0) SyncCheckState.OK else SyncCheckState.WARN,
-                        detail = "${if (sEcdh) "Android OK" else "Android missing"} · $sWebCount Web"
-                    )
-                }.onFailure { err ->
-                    items += SyncCheckItem(
-                        label = "Firestore Users",
-                        state = SyncCheckState.ERROR,
-                        detail = err.message ?: "Read failed"
-                    )
-                }
-            }
-
-            runCatching {
-                db.collection("appConfig").document("update").get().await()
-                items += SyncCheckItem(
-                    label = "Firestore Rules (appConfig)",
-                    state = SyncCheckState.OK,
-                    detail = "Readable (rules updated)"
-                )
-            }.onFailure { err ->
-                val msg = err.message ?: "Read denied"
-                items += SyncCheckItem(
-                    label = "Firestore Rules (appConfig)",
-                    state = SyncCheckState.WARN,
-                    detail = if (msg.contains("PERMISSION_DENIED", ignoreCase = true)) {
-                        "PERMISSION_DENIED — publish updated rules"
-                    } else msg
-                )
-            }
-
+        if (signedIn && uid != null) {
             val pendingCount = runCatching {
                 messageDao.getPendingOutgoing(uid, now).size
             }.getOrDefault(0)
@@ -304,16 +222,26 @@ class ChatRepository(
         }
 
         items += SyncCheckItem(
-            label = when {
-                AppConfig.isR2Configured -> "Media Storage (Cloudflare R2)"
-                AppConfig.isSupabaseConfigured -> "Media Storage (Supabase)"
-                else -> "Media Storage (Cloudflare R2)"
-            },
-            state = if (AppConfig.isMediaStorageConfigured) SyncCheckState.OK else SyncCheckState.WARN,
-            detail = when {
-                AppConfig.isR2Configured -> "Cloudflare R2 (10 GB Free · E2EE)"
-                AppConfig.isSupabaseConfigured -> "Supabase Storage (fallback)"
-                else -> "Not configured — add R2_WORKER_URL or Supabase"
+            label = "Cloudflare D1 Relay",
+            state = if (cfRelayActive) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = if (cfRelayActive) {
+                "Active (E2EE Â· deleted immediately on delivery)"
+            } else {
+                "Connecting to Cloudflare Workerâ€¦"
+            }
+        )
+        items += SyncCheckItem(
+            label = "Linked Devices",
+            state = SyncCheckState.OK,
+            detail = "Partner: ${cachedCfPartnerDevices.size} Â· Own: ${cachedCfSelfDevices.size}"
+        )
+        items += SyncCheckItem(
+            label = "Media Relay (Cloudflare R2)",
+            state = if (AppConfig.isR2Configured) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = if (AppConfig.isR2Configured) {
+                "Active (E2EE Â· auto-deleted after receipt)"
+            } else {
+                "Not configured â€” add R2_WORKER_URL"
             }
         )
         items += SyncCheckItem(
@@ -331,27 +259,6 @@ class ChatRepository(
             )
         }
 
-        val q = quotaTracker.snapshot.value
-        items += SyncCheckItem(
-            label = "Cloud History Sync",
-            state = if (historyCrypto.hasKey()) SyncCheckState.OK else SyncCheckState.WARN,
-            detail = if (historyCrypto.hasKey()) "Active (Option B · E2EE)" else "Off — enable in Settings → Backup"
-        )
-        items += SyncCheckItem(
-            label = "Cloudflare D1 Chat Sync",
-            state = if (cfRelayActive || cfD1Active) SyncCheckState.OK else SyncCheckState.WARN,
-            detail = when {
-                cfRelayActive -> "WhatsApp Relay Mode (E2EE · 0 cloud history)"
-                cfD1Active -> "Active (5M reads · 100K writes/day FREE)"
-                else -> "Using Firestore fallback (deploy updated worker.js)"
-            }
-        )
-        items += SyncCheckItem(
-            label = if (q.isWarning) "Firestore Quota WARNING (≥70%)" else "Firestore Quota (Today)",
-            state = if (q.isWarning) SyncCheckState.ERROR else SyncCheckState.OK,
-            detail = q.summaryLine
-        )
-
         return SyncDiagnostics(checkedAt = now, items = items)
     }
 
@@ -365,64 +272,127 @@ class ChatRepository(
 
     fun isRelayModeActive(): Boolean = cfRelayActive
 
+    @Volatile private var cfLastActivityMs: Long = System.currentTimeMillis()
+    @Volatile private var cfIsForeground: Boolean = true
+
+    fun markAppForeground(foreground: Boolean) {
+        cfIsForeground = foreground
+        if (foreground) {
+            cfLastActivityMs = System.currentTimeMillis()
+            val uid = _currentUid.value
+            if (!uid.isNullOrBlank() && cfSyncJob?.isActive != true) {
+                startCloudflareSyncLoop(uid)
+            }
+        }
+    }
+
+    private val cfWakeChannel = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+    fun noteUserActivity() {
+        cfLastActivityMs = System.currentTimeMillis()
+        cfWakeChannel.trySend(Unit)
+    }
+
     private fun startCloudflareSyncLoop(myUid: String) {
         cfSyncJob?.cancel()
         cfSyncJob = scope.launch {
-            val relayReady = cfChatClient.isRelayModeReady(force = true)
-            val d1Ready = relayReady || cfChatClient.isD1Ready(force = false)
-            cfRelayActive = relayReady
-            cfD1Active = d1Ready
-            if (!d1Ready) return@launch
+            var cfDeviceRegistered = false
+            var lastRegisterAtMs = 0L
+            val partnerUid = AppConfig.partnerUidFor(myUid)
 
-            // Stop Firestore listeners so we consume 0 Firestore reads/writes!
-            historyListener?.remove(); historyListener = null
-            if (relayReady) {
-                relayListener?.remove(); relayListener = null
-                eventsListener?.remove(); eventsListener = null
-                partnerListener?.remove(); partnerListener = null
-            }
-
-            // Register this phone's public ECDH key in D1 devices table (WhatsApp-style — no passphrase!)
-            if (relayReady) {
-                val initToken = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
-                if (initToken != null) {
-                    cfChatClient.registerDevice("android", "android", ecdhBridge.publicKeySpkiBase64, initToken)
-                    cfChatClient.getDevices(initToken).onSuccess { (selfDevs, partnerDevs) ->
-                        cachedCfSelfDevices = selfDevs
-                        cachedCfPartnerDevices = partnerDevs
-                        cfLastDevicesFetchMs = System.currentTimeMillis()
+            while (cfIsForeground) {
+                // Keep retrying /health until Worker is reachable (never give up on temporary offline/DNS blip!)
+                if (!cfRelayActive) {
+                    val relayReady = cfChatClient.isRelayModeReady(force = true)
+                    val d1Ready = relayReady || cfChatClient.isD1Ready(force = false)
+                    cfRelayActive = relayReady
+                    cfD1Active = d1Ready
+                    if (d1Ready) {
+                        historyListener?.remove(); historyListener = null
+                    }
+                    if (relayReady) {
+                        relayListener?.remove(); relayListener = null
+                        eventsListener?.remove(); eventsListener = null
+                        partnerListener?.remove(); partnerListener = null
+                    }
+                    if (!d1Ready) {
+                        kotlinx.coroutines.delay(5000L)
+                        continue
                     }
                 }
-            }
 
-            val partnerUid = AppConfig.partnerUidFor(myUid)
-            while (true) {
                 runCatching {
                     val token = auth?.currentUser?.getIdToken(false)?.await()?.token ?: return@runCatching
                     val now = System.currentTimeMillis()
 
                     if (cfRelayActive) {
-                        // Refresh linked device public keys every 30s (1 tiny read)
-                        if (now - cfLastDevicesFetchMs >= 30_000L) {
+                        // Retry device registration until it succeeds, and refresh every 10 min
+                        if (!cfDeviceRegistered || (now - lastRegisterAtMs) >= 600_000L) {
+                            val reg = cfChatClient.registerDevice("android", "android", ecdhBridge.publicKeySpkiBase64, token)
+                            if (reg.isSuccess) {
+                                cfDeviceRegistered = true
+                                lastRegisterAtMs = now
+                                // Sync local profile name & photo into Cloudflare D1 presence once on connect
+                                val localName = prefs.getString(KEY_MY_NAME, null)?.takeIf { it.isNotBlank() }
+                                val localPhoto = prefs.getString(KEY_MY_PHOTO, null)?.takeIf { it.isNotBlank() }
+                                if (localName != null || localPhoto != null) {
+                                    cfChatClient.updatePresence(
+                                        online = true,
+                                        typing = null,
+                                        displayName = localName,
+                                        photoBase64 = localPhoto,
+                                        idToken = token
+                                    )
+                                }
+                                // Flush any pending messages queued while offline / registering
+                                scope.launch { expireAndRetryPending() }
+                            }
+                        }
+
+                        // Refresh linked device public keys every 30 min (or immediately if cache is empty)
+                        if (cachedCfPartnerDevices.isEmpty() || now - cfLastDevicesFetchMs >= 1_800_000L) {
                             cfLastDevicesFetchMs = now
                             cfChatClient.getDevices(token).onSuccess { (selfDevs, partnerDevs) ->
                                 cachedCfSelfDevices = selfDevs
                                 cachedCfPartnerDevices = partnerDevs
+                                val pEcdh = partnerDevs.firstOrNull { it.platform == "android" }?.pubKey
+                                    ?: partnerDevs.firstOrNull()?.pubKey
+                                if (!pEcdh.isNullOrBlank()) {
+                                    prefs.edit().putString(KEY_PARTNER_PUBKEY, pEcdh).apply()
+                                    _partnerPresence.value = _partnerPresence.value.copy(publicKeyBase64 = pEcdh)
+                                }
                             }
                         }
 
-                        // 1. Pull ephemeral E2EE relay envelopes & IMMEDIATELY delete from D1 after saving locally!
-                        val envs = cfChatClient.pullRelayEnvelopes("android", token).getOrNull().orEmpty()
+                        // 3-in-1 combined request: relay + events + partner presence (cuts Worker requests by 67%!)
+                        val pollRes = cfChatClient.pollAll("android", token).getOrNull()
+                        val envs = pollRes?.envelopes.orEmpty()
                         if (envs.isNotEmpty()) {
+                            cfLastActivityMs = now
                             val ackIds = mutableListOf<String>()
                             val deliveredBySender = mutableMapOf<String, MutableList<String>>()
                             for (env in envs) {
-                                ackIds.add(env.id)
                                 val payload = runCatching {
                                     MessagePayload.fromJsonString(
                                         ecdhBridge.decrypt(env.ciphertext, env.senderPubKey, env.logicalId)
                                     )
-                                }.getOrNull() ?: continue
+                                }.getOrNull()
+                                if (payload == null) {
+                                    ackIds.add(env.id)
+                                    continue
+                                }
+                                val mediaPath = payload.mediaObjectPath ?: env.mediaObjectPath.takeIf { it.isNotBlank() }
+                                // Download & save encrypted photo/video/voice/file locally FIRST so Worker can safely delete it from R2 on ACK!
+                                if (mediaPath != null && !mediaStore.hasEncryptedMedia(env.logicalId)) {
+                                    val dl = storageClient.downloadEncryptedObject(mediaPath, token)
+                                    if (dl.isSuccess) {
+                                        mediaStore.saveCiphertextBytes(env.logicalId, dl.getOrThrow())
+                                    } else {
+                                        // Do NOT ACK yet â€” retry next tick before R2 deletes the blob!
+                                        continue
+                                    }
+                                }
+                                ackIds.add(env.id)
                                 val entity = MessageEntity(
                                     id = env.logicalId,
                                     senderUid = env.senderUid,
@@ -432,7 +402,7 @@ class ChatRepository(
                                     uploadProgress = 1f,
                                     isDeleted = false,
                                     expiresAt = env.expiresAt.takeIf { it > 0L } ?: (now + AppConfig.RELAY_EXPIRY_MILLIS),
-                                    mediaObjectPath = payload.mediaObjectPath ?: env.mediaObjectPath.takeIf { it.isNotBlank() },
+                                    mediaObjectPath = mediaPath,
                                     encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), env.logicalId)
                                 )
                                 messageDao.insertIgnore(entity)
@@ -469,9 +439,9 @@ class ChatRepository(
                             }
                         }
 
-                        // 2. Pull ephemeral DELIVERED / SEEN / DELETE events & IMMEDIATELY delete from D1!
-                        val events = cfChatClient.pullRelayEvents("android", token).getOrNull().orEmpty()
+                        val events = pollRes?.events.orEmpty()
                         if (events.isNotEmpty()) {
+                            cfLastActivityMs = now
                             val ackEvIds = mutableListOf<String>()
                             for (ev in events) {
                                 ackEvIds.add(ev.id)
@@ -488,6 +458,32 @@ class ChatRepository(
                                 }
                             }
                             if (ackEvIds.isNotEmpty()) cfChatClient.ackRelayEvents(ackEvIds, token)
+                        }
+
+                        // Hydrate own profile pic & name from Cloudflare D1 if missing locally (fresh login!)
+                        if (pollRes?.selfPhotoBase64 != null && prefs.getString(KEY_MY_PHOTO, null).isNullOrBlank()) {
+                            prefs.edit().putString(KEY_MY_PHOTO, pollRes.selfPhotoBase64).apply()
+                            _myProfile.value = _myProfile.value.copy(photoBase64 = pollRes.selfPhotoBase64)
+                        }
+                        if (pollRes?.selfDisplayName != null && prefs.getString(KEY_MY_NAME, null).isNullOrBlank()) {
+                            prefs.edit().putString(KEY_MY_NAME, pollRes.selfDisplayName).apply()
+                            _myProfile.value = _myProfile.value.copy(displayName = pollRes.selfDisplayName)
+                        }
+                        // Partner presence comes free inside /api/poll! Only POST heartbeat once per 2 min.
+                        val p = pollRes?.partner
+                        if (p != null) {
+                            if (p.typing) cfLastActivityMs = now
+                            _partnerPresence.value = _partnerPresence.value.copy(
+                                online = p.online,
+                                lastSeen = if (p.lastSeen > 0L) p.lastSeen else _partnerPresence.value.lastSeen,
+                                typing = p.typing,
+                                displayName = p.displayName ?: _partnerPresence.value.displayName,
+                                photoBase64 = p.photoBase64 ?: _partnerPresence.value.photoBase64
+                            )
+                        }
+                        if (now - cfLastPresenceBeatMs >= 120_000L) {
+                            cfLastPresenceBeatMs = now
+                            cfChatClient.updatePresence(online = true, typing = null, idToken = token)
                         }
                     } else if (historyCrypto.hasKey()) {
                         // Legacy D1 history mode (fallback if Worker hasn't been redeployed with relay endpoints yet)
@@ -541,24 +537,33 @@ class ChatRepository(
                         }
                     }
 
-                    // 3. Presence: mostly GET (1 read), POST heartbeat at most once per 45s
-                    val p = if (now - cfLastPresenceBeatMs >= 45_000L) {
-                        cfLastPresenceBeatMs = now
-                        cfChatClient.updatePresence(online = true, typing = null, idToken = token).getOrNull()
-                    } else {
-                        cfChatClient.getPresence(token).getOrNull()
-                    }
-                    if (p != null) {
-                        _partnerPresence.value = _partnerPresence.value.copy(
-                            online = p.online,
-                            lastSeen = if (p.lastSeen > 0L) p.lastSeen else _partnerPresence.value.lastSeen,
-                            typing = p.typing,
-                            displayName = p.displayName ?: _partnerPresence.value.displayName,
-                            photoBase64 = p.photoBase64 ?: _partnerPresence.value.photoBase64
-                        )
+                    // Skip redundant presence fetch when relayMode already received it inside /api/poll!
+                    if (!cfRelayActive) {
+                        val p = if (now - cfLastPresenceBeatMs >= 120_000L) {
+                            cfLastPresenceBeatMs = now
+                            cfChatClient.updatePresence(online = true, typing = null, idToken = token).getOrNull()
+                        } else {
+                            cfChatClient.getPresence(token).getOrNull()
+                        }
+                        if (p != null) {
+                            _partnerPresence.value = _partnerPresence.value.copy(
+                                online = p.online,
+                                lastSeen = if (p.lastSeen > 0L) p.lastSeen else _partnerPresence.value.lastSeen,
+                                typing = p.typing,
+                                displayName = p.displayName ?: _partnerPresence.value.displayName,
+                                photoBase64 = p.photoBase64 ?: _partnerPresence.value.photoBase64
+                            )
+                        }
                     }
                 }
-                kotlinx.coroutines.delay(if (cfRelayActive) 2500L else 3500L)
+                // Sweet-spot adaptive polling: 1.5s active -> 4s idle (>30s) -> 10s deep idle (>3m), wakes instantly on send/typing!
+                val idleMs = System.currentTimeMillis() - cfLastActivityMs
+                val nextDelay = when {
+                    idleMs < 30_000L -> 1500L
+                    idleMs < 180_000L -> 4000L
+                    else -> 10_000L
+                }
+                kotlinx.coroutines.withTimeoutOrNull(nextDelay) { cfWakeChannel.receive() }
             }
         }
     }
@@ -647,25 +652,20 @@ class ChatRepository(
         require(trimmed.isNotEmpty() && trimmed.length <= 40) {
             "Name must be between 1 and 40 characters."
         }
-        val uid = _currentUid.value ?: error("Not signed in.")
         prefs.edit().putString(KEY_MY_NAME, trimmed).apply()
         _myProfile.value = _myProfile.value.copy(displayName = trimmed)
-        val db = firestore ?: error("Firebase is not initialized.")
-        db.collection("users").document(uid)
-            .set(mapOf("displayName" to trimmed, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
-            .await()
+        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+            ?: error("Not signed in.")
+        cfChatClient.updatePresence(online = true, typing = null, displayName = trimmed, idToken = token).getOrThrow()
     }
 
     suspend fun updateMyProfilePhotoBytes(jpegBytes: ByteArray): Result<Unit> = runCatching {
-        val uid = _currentUid.value ?: error("Not signed in.")
         val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-
         prefs.edit().putString(KEY_MY_PHOTO, base64).apply()
         _myProfile.value = _myProfile.value.copy(photoBase64 = base64)
-        val db = firestore ?: error("Firebase is not initialized.")
-        db.collection("users").document(uid)
-            .set(mapOf("photoBase64" to base64, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
-            .await()
+        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+            ?: error("Not signed in.")
+        cfChatClient.updatePresence(online = true, typing = null, photoBase64 = base64, idToken = token).getOrThrow()
     }
 
     suspend fun updateMyProfilePhoto(uri: Uri): Result<Unit> = runCatching {
@@ -698,10 +698,9 @@ class ChatRepository(
 
         prefs.edit().putString(KEY_MY_PHOTO, base64).apply()
         _myProfile.value = _myProfile.value.copy(photoBase64 = base64)
-        val db = firestore ?: error("Firebase is not initialized.")
-        db.collection("users").document(uid)
-            .set(mapOf("photoBase64" to base64, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
-            .await()
+        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+            ?: error("Not signed in.")
+        cfChatClient.updatePresence(online = true, typing = null, photoBase64 = base64, idToken = token).getOrThrow()
     }
 
     private fun applyExifOrientation(bitmap: Bitmap, rawBytes: ByteArray): Bitmap {
@@ -738,10 +737,9 @@ class ChatRepository(
         val uid = _currentUid.value ?: error("Not signed in.")
         prefs.edit().remove(KEY_MY_PHOTO).apply()
         _myProfile.value = _myProfile.value.copy(photoBase64 = null)
-        val db = firestore ?: error("Firebase is not initialized.")
-        db.collection("users").document(uid)
-            .set(mapOf("photoBase64" to "", "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
-            .await()
+        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+            ?: error("Not signed in.")
+        cfChatClient.updatePresence(online = true, typing = null, photoBase64 = "", idToken = token).getOrThrow()
     }
 
     suspend fun changeEmail(currentPassword: String, newEmail: String): Result<String> = runCatching {
@@ -894,6 +892,7 @@ class ChatRepository(
      */
     fun setTyping(typing: Boolean) {
         val uid = _currentUid.value ?: return
+        if (typing) noteUserActivity()
         val now = System.currentTimeMillis()
         if (typing && lastTypingWritten && (now - lastTypingWriteAtMs) < TYPING_THROTTLE_MS) {
             return
@@ -1004,14 +1003,28 @@ class ChatRepository(
         )
     }
 
-    fun getSafetyCode(): String? {
-        val myKey = prefs.getString(KEY_MY_PUBKEY, null) ?: runCatching {
-            cryptoManager.exportPublicKeyBase64().also {
-                prefs.edit().putString(KEY_MY_PUBKEY, it).apply()
+    suspend fun refreshDevicesForSafetyCode() {
+        val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull() ?: return
+        cfChatClient.getDevices(token).onSuccess { (selfDevs, partnerDevs) ->
+            cachedCfSelfDevices = selfDevs
+            cachedCfPartnerDevices = partnerDevs
+            cfLastDevicesFetchMs = System.currentTimeMillis()
+            val pEcdh = partnerDevs.firstOrNull { it.platform == "android" }?.pubKey
+                ?: partnerDevs.firstOrNull()?.pubKey
+            if (!pEcdh.isNullOrBlank()) {
+                prefs.edit().putString(KEY_PARTNER_PUBKEY, pEcdh).apply()
+                _partnerPresence.value = _partnerPresence.value.copy(publicKeyBase64 = pEcdh)
             }
-        }.getOrNull() ?: return null
-        val partnerKey = _partnerPresence.value.publicKeyBase64
-            ?: prefs.getString(KEY_PARTNER_PUBKEY, null)
+        }
+    }
+
+    fun getSafetyCode(): String? {
+        // Use the actual Cloudflare D1 E2EE ECDH P-256 keys (Android <-> Android & Web match identically!)
+        val myKey = ecdhBridge.publicKeySpkiBase64.takeIf { it.isNotBlank() } ?: return null
+        val partnerKey = cachedCfPartnerDevices.firstOrNull { it.platform == "android" }?.pubKey
+            ?: cachedCfPartnerDevices.firstOrNull()?.pubKey
+            ?: _partnerPresence.value.publicKeyBase64
+            ?: prefs.getString(KEY_PARTNER_PUBKEY, null)?.takeIf { it.isNotBlank() }
             ?: return null
         return cryptoManager.computeSafetyCode(myKey, partnerKey)
     }
@@ -1020,6 +1033,7 @@ class ChatRepository(
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return Result.success(Unit)
         val myUid = _currentUid.value ?: return Result.failure(IllegalStateException("Not logged in"))
+        noteUserActivity()
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
         val payload = MessagePayload(type = MessageType.TEXT, text = trimmed, replyTo = replyTo)
@@ -1292,74 +1306,7 @@ class ChatRepository(
 
     fun startListeners(myUid: String) {
         stopListeners()
-        val db = firestore ?: return
-        val partnerUid = AppConfig.partnerUidFor(myUid)
-
-        if (partnerUid != null) {
-            partnerListener = db.collection("users").document(partnerUid)
-                .addSnapshotListener { snap, _ ->
-                    if (snap != null && snap.exists()) {
-                        val pubKey = snap.getString("publicKey")
-                        if (!pubKey.isNullOrBlank()) {
-                            prefs.edit().putString(KEY_PARTNER_PUBKEY, pubKey).apply()
-                        }
-                        val rawTyping = snap.getBoolean("typing") ?: false
-                        val typingAt = snap.getLong("typingAt") ?: 0L
-                        val now = System.currentTimeMillis()
-                        val isFreshTyping = rawTyping && (typingAt == 0L || (now - typingAt) < 9_000L)
-
-                        typingExpiryJob?.cancel()
-                        if (isFreshTyping) {
-                            typingExpiryJob = scope.launch {
-                                kotlinx.coroutines.delay(8_000L)
-                                _partnerPresence.value = _partnerPresence.value.copy(typing = false)
-                            }
-                        }
-
-                        partnerDocLoadedOnce = true
-                        quotaTracker.recordReads(1)
-                        _partnerPresence.value = PartnerPresence(
-                            online = snap.getBoolean("online") ?: false,
-                            lastSeen = snap.getLong("lastSeen") ?: 0L,
-                            typing = isFreshTyping,
-                            publicKeyBase64 = pubKey ?: prefs.getString(KEY_PARTNER_PUBKEY, null),
-                            webEcdhPublicKeyBase64 = snap.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() },
-                            webDevices = extractActiveWebDevices(snap.get("webDevices") as? Map<*, *>),
-                            displayName = snap.getString("displayName")?.takeIf { it.isNotBlank() },
-                            photoBase64 = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
-                        )
-                    }
-                }
-        }
-
-        relayListener = db.collection("relay")
-            .whereEqualTo("recipientUid", myUid)
-            .addSnapshotListener { snap, _ ->
-                val added = snap?.documentChanges?.filter {
-                    it.type == com.google.firebase.firestore.DocumentChange.Type.ADDED
-                }.orEmpty()
-                if (added.isNotEmpty()) quotaTracker.recordReads(added.size)
-                added.forEach { change ->
-                    val doc = change.document
-                    val data = doc.data
-                    scope.launch { handleIncomingRelayDoc(myUid, doc.id, data) }
-                }
-            }
-
-        eventsListener = db.collection("events")
-            .whereEqualTo("recipientUid", myUid)
-            .addSnapshotListener { snap, _ ->
-                val added = snap?.documentChanges?.filter {
-                    it.type == com.google.firebase.firestore.DocumentChange.Type.ADDED
-                }.orEmpty()
-                if (added.isNotEmpty()) quotaTracker.recordReads(added.size)
-                added.forEach { change ->
-                    val doc = change.document
-                    val data = doc.data
-                    scope.launch { handleIncomingEventDoc(doc.id, data) }
-                }
-            }
-        startHistoryListener(myUid)
+        // All message sync, receipts, deletes, devices, and presence run exclusively via Cloudflare D1 ephemeral relay (0 Firestore reads/writes!).
         startCloudflareSyncLoop(myUid)
     }
 
@@ -1377,7 +1324,7 @@ class ChatRepository(
                     historyCrypto.decrypt(existingCt, HistoryCrypto.CANARY_ID, derived)
                 }.getOrNull()
                 require(plain == HistoryCrypto.CANARY_TEXT) {
-                    "Wrong Sync Passphrase — does not match existing cloud history."
+                    "Wrong Sync Passphrase â€” does not match existing cloud history."
                 }
             } else {
                 val ct = historyCrypto.encrypt(HistoryCrypto.CANARY_TEXT, HistoryCrypto.CANARY_ID, derived)
@@ -1401,7 +1348,7 @@ class ChatRepository(
                 historyCrypto.decrypt(ct, HistoryCrypto.CANARY_ID, derived)
             }.getOrNull()
             require(plain == HistoryCrypto.CANARY_TEXT) {
-                "Wrong Sync Passphrase — does not match existing cloud history."
+                "Wrong Sync Passphrase â€” does not match existing cloud history."
             }
         } else {
             val ct = historyCrypto.encrypt(HistoryCrypto.CANARY_TEXT, HistoryCrypto.CANARY_ID, derived)
@@ -1527,7 +1474,7 @@ class ChatRepository(
             require(pcPubKey.length >= 40) { "Invalid QR public key." }
 
             val idToken = auth?.currentUser?.getIdToken(false)?.await()?.token
-                ?: error("Not signed in — please sign in on your phone first.")
+                ?: error("Not signed in â€” please sign in on your phone first.")
 
             val historyKeyB64 = historyCrypto.exportKeyBase64()
             val encHistoryKey = if (!historyKeyB64.isNullOrBlank()) {
@@ -1633,7 +1580,7 @@ class ChatRepository(
         val items = messageDao.getAllOrdered().filter { !it.isDeleted && it.senderUid in allowed }
         require(items.isNotEmpty()) { "No messages to archive." }
 
-        onProgress("Compressing ${items.size} messages…")
+        onProgress("Compressing ${items.size} messagesâ€¦")
         val arr = org.json.JSONArray()
         for (entity in items) {
             val payload = runCatching {
@@ -1665,12 +1612,12 @@ class ChatRepository(
             ?: error("Auth token unavailable. Sign in again.")
 
         val mbText = String.format(java.util.Locale.US, "%.2f", encBytes.size / (1024.0 * 1024.0))
-        onProgress("Uploading $mbText MB to R2…")
+        onProgress("Uploading $mbText MB to R2â€¦")
         storageClient.uploadEncryptedObject(objectPath, encBytes, token) { frac ->
-            onProgress("Uploading to R2… ${(frac * 100).toInt()}%")
+            onProgress("Uploading to R2â€¦ ${(frac * 100).toInt()}%")
         }.getOrThrow()
 
-        onProgress("Updating encrypted archive pointer…")
+        onProgress("Updating encrypted archive pointerâ€¦")
         val useCf = cfD1Active || cfChatClient.isD1Ready(force = false)
         val existingCt = if (useCf) {
             cfChatClient.getMeta(HistoryCrypto.ARCHIVE_ID, token).getOrNull().orEmpty()
@@ -1739,7 +1686,7 @@ class ChatRepository(
         val token = auth?.currentUser?.getIdToken(false)?.await()?.token
             ?: error("Auth token unavailable. Sign in again.")
 
-        onProgress("Reading archive index…")
+        onProgress("Reading archive indexâ€¦")
         val useCf = cfD1Active || cfChatClient.isD1Ready(force = false)
         val ct = if (useCf) {
             cfChatClient.getMeta(HistoryCrypto.ARCHIVE_ID, token).getOrNull().orEmpty()
@@ -1767,9 +1714,9 @@ class ChatRepository(
             val objectPath = entry.optString("objectPath")
             if (archiveId.isBlank() || objectPath.isBlank()) continue
 
-            onProgress("Downloading archive ${idx + 1}/${archives.length()} from R2…")
+            onProgress("Downloading archive ${idx + 1}/${archives.length()} from R2â€¦")
             val encBytes = storageClient.downloadEncryptedObject(objectPath, token).getOrThrow()
-            onProgress("Decrypting archive ${idx + 1}/${archives.length()}…")
+            onProgress("Decrypting archive ${idx + 1}/${archives.length()}â€¦")
             val jsonText = historyCrypto.decryptArchiveBytes(encBytes, archiveId)
             val rows = org.json.JSONArray(jsonText)
             val batch = ArrayList<MessageEntity>(2000)
@@ -1913,11 +1860,19 @@ class ChatRepository(
         }
         if (!checkNetworkConnected()) {
             _isOnline.value = false
-            _lastSendError.value = "No internet connection — message stays pending."
+            _lastSendError.value = "No internet connection â€” message stays pending."
             Log.w(TAG, "attemptRelaySend aborted: offline")
             return
         }
         _isOnline.value = true
+
+        // Probe relayMode on demand in case user hit Send before initial /health finished
+        if (!cfRelayActive) {
+            if (cfChatClient.isRelayModeReady(force = true)) {
+                cfRelayActive = true
+                cfD1Active = true
+            }
+        }
 
         // WhatsApp-style Ephemeral E2EE Relay on Cloudflare D1 (NO passphrase needed, deleted on delivery!)
         if (cfRelayActive) {
@@ -2004,8 +1959,12 @@ class ChatRepository(
             if (sendRes.isSuccess) {
                 _lastSendError.value = null
                 messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
-                pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
-                    Log.w(TAG, err.message ?: "Push trigger failed")
+                noteUserActivity()
+                // Fire FCM push asynchronously so single-tick appears immediately!
+                scope.launch {
+                    pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
+                        Log.w(TAG, err.message ?: "Push trigger failed")
+                    }
                 }
             } else {
                 val errMsg = sendRes.exceptionOrNull()?.message ?: "Relay send failed"
@@ -2014,296 +1973,12 @@ class ChatRepository(
             return
         }
 
-        // Legacy Cloudflare D1 history path (only if Worker hasn't deployed relay endpoints yet)
-        if (cfD1Active) {
-            if (!historyCrypto.hasKey()) {
-                _lastSendError.value = "Sync Passphrase required — enter it in the popup or Settings → Backup to send via Cloudflare D1."
-                return
-            }
-            val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
-            if (token == null) {
-                _lastSendError.value = "Auth token unavailable. Please sign in again."
-                return
-            }
-            if (payload.mediaObjectPath != null) {
-                messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, 0.05f)
-                val encryptedBytes = mediaStore.readEncryptedBytes(entity.id) ?: run {
-                    messageDao.updateStatus(entity.id, MessageStatus.FAILED.name, 0f)
-                    _lastSendError.value = "Encrypted media file missing locally."
-                    return
-                }
-                val uploadResult = storageClient.uploadEncryptedObject(
-                    objectPath = payload.mediaObjectPath,
-                    encryptedBytes = encryptedBytes,
-                    firebaseIdToken = token,
-                    onProgress = { progress ->
-                        scope.launch {
-                            messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, progress)
-                        }
-                    }
-                )
-                if (uploadResult.isFailure) {
-                    val errMsg = uploadResult.exceptionOrNull()?.message ?: "Media upload failed."
-                    _lastSendError.value = "Media upload failed: $errMsg"
-                    messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
-                    return
-                }
-            }
-            val cfSend = runCatching {
-                val ct = historyCrypto.encrypt(payload.toJsonString(), entity.id)
-                cfChatClient.sendMessage(entity.id, myUid, payload.type.name, entity.timestamp, ct, token).getOrThrow()
-            }
-            if (cfSend.isSuccess) {
-                _lastSendError.value = null
-                messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
-                pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
-                    Log.w(TAG, err.message ?: "Push trigger failed")
-                }
-            } else {
-                val errMsg = cfSend.exceptionOrNull()?.message ?: "Unknown error"
-                Log.e(TAG, "Cloudflare D1 send failed: $errMsg")
-                _lastSendError.value = "Cloudflare D1 send failed: $errMsg"
-            }
-            return
-        }
-
-        // Use cached partner presence from our live listener (0 extra Firestore .get() reads per message!)
-        val cachedPartner = _partnerPresence.value
-        val partnerSnap = if (!partnerDocLoadedOnce || (cachedPartner.publicKeyBase64.isNullOrBlank() && cachedPartner.webDevices.isEmpty() && cachedPartner.webEcdhPublicKeyBase64.isNullOrBlank())) {
-            runCatching {
-                db.collection("users").document(partnerUid).get().await().also {
-                    quotaTracker.recordReads(1)
-                    partnerDocLoadedOnce = true
-                }
-            }.onFailure { err ->
-                Log.w(TAG, "Failed to fetch partner doc: ${err.message}")
-            }.getOrNull()
-        } else null
-
-        val partnerPubKey = partnerSnap?.getString("publicKey")?.takeIf { it.isNotBlank() }?.also {
-            prefs.edit().putString(KEY_PARTNER_PUBKEY, it).apply()
-        }
-            ?: cachedPartner.publicKeyBase64
-            ?: prefs.getString(KEY_PARTNER_PUBKEY, null)
-
-        // Only require Firebase ID token upfront when uploading media to Supabase Storage.
-        var idToken: String? = null
-        if (payload.mediaObjectPath != null) {
-            idToken = runCatching {
-                auth?.currentUser?.getIdToken(false)?.await()?.token
-            }.onFailure { err ->
-                Log.e(TAG, "getIdToken failed for media upload: ${err.message}")
-            }.getOrNull()
-            if (idToken == null) {
-                _lastSendError.value = "Auth token unavailable for media upload. Check login."
-                return
-            }
-
-            messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, 0.05f)
-            val encryptedBytes = mediaStore.readEncryptedBytes(entity.id) ?: run {
-                messageDao.updateStatus(entity.id, MessageStatus.FAILED.name, 0f)
-                _lastSendError.value = "Encrypted media file missing locally."
-                return
-            }
-            val uploadResult = storageClient.uploadEncryptedObject(
-                objectPath = payload.mediaObjectPath,
-                encryptedBytes = encryptedBytes,
-                firebaseIdToken = idToken,
-                onProgress = { progress ->
-                    scope.launch {
-                        messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, progress)
-                    }
-                }
-            )
-            if (uploadResult.isFailure) {
-                val errMsg = uploadResult.exceptionOrNull()?.message ?: "Media upload failed."
-                Log.e(TAG, "Media upload failed: $errMsg")
-                _lastSendError.value = "Media upload failed: $errMsg"
-                messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
-                return
-            }
-        }
-
-        var anySaved = false
-        var lastError: String? = null
-
-        // 2a. Hybrid-encrypt payload envelope using partner's Android Tink public keyset.
-        if (!partnerPubKey.isNullOrBlank()) {
-            val androidSend = runCatching {
-                val ciphertext = cryptoManager.encryptForPartner(
-                    plaintext = payload.toJsonString().toByteArray(Charsets.UTF_8),
-                    partnerPublicKeyBase64 = partnerPubKey,
-                    associatedData = entity.id.toByteArray(Charsets.UTF_8)
-                )
-                val relayDoc = hashMapOf(
-                    "id" to entity.id,
-                    "senderUid" to myUid,
-                    "recipientUid" to partnerUid,
-                    "type" to payload.type.name,
-                    "ciphertext" to ciphertext,
-                    "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
-                    "createdAt" to entity.timestamp,
-                    "expiresAt" to entity.expiresAt
-                )
-                db.collection("relay").document(entity.id).set(relayDoc).await()
-                quotaTracker.recordWrites(1)
-            }
-            if (androidSend.isSuccess) {
-                anySaved = true
-            } else {
-                lastError = androidSend.exceptionOrNull()?.message ?: "Android relay write failed."
-                Log.e(TAG, "Android relay send failed: $lastError")
-            }
-        } else {
-            Log.w(TAG, "Partner Android publicKey missing; trying Web mirror.")
-        }
-
-        // 2b. Mirror an ECDH-encrypted copy to active partner Web browsers (uses cached devices — 0 extra reads!)
-        val targets = cachedPartner.webDevices.ifEmpty {
-            extractActiveWebDevices(partnerSnap?.get("webDevices") as? Map<*, *>)
-        }
-
-        if (targets.isNotEmpty()) {
-            targets.forEach { (devId, pubKey) ->
-                val webSend = runCatching {
-                    val webCipher = ecdhBridge.encrypt(
-                        plaintextJson = payload.toJsonString(),
-                        peerPublicKeySpkiBase64 = pubKey,
-                        messageId = entity.id
-                    )
-                    val webRelayDoc = hashMapOf(
-                        "id" to entity.id,
-                        "senderUid" to myUid,
-                        "recipientUid" to partnerUid,
-                        "type" to payload.type.name,
-                        "encVersion" to "ecdh-v1",
-                        "targetPlatform" to "web",
-                        "targetDeviceId" to devId,
-                        "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
-                        "ciphertext" to webCipher,
-                        "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
-                        "createdAt" to entity.timestamp,
-                        "expiresAt" to entity.expiresAt
-                    )
-                    db.collection("relay").document("${entity.id}_w_$devId").set(webRelayDoc).await()
-                    quotaTracker.recordWrites(1)
-                }
-                if (webSend.isSuccess) {
-                    anySaved = true
-                } else {
-                    lastError = webSend.exceptionOrNull()?.message ?: "Web relay write failed."
-                    Log.e(TAG, "Web relay send failed ($devId): $lastError")
-                }
-            }
-        } else {
-            val fallbackWebKey = cachedPartner.webEcdhPublicKeyBase64
-                ?: partnerSnap?.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() }
-            if (fallbackWebKey != null) {
-                val webSend = runCatching {
-                    val webCipher = ecdhBridge.encrypt(
-                        plaintextJson = payload.toJsonString(),
-                        peerPublicKeySpkiBase64 = fallbackWebKey,
-                        messageId = entity.id
-                    )
-                    val webRelayDoc = hashMapOf(
-                        "id" to entity.id,
-                        "senderUid" to myUid,
-                        "recipientUid" to partnerUid,
-                        "type" to payload.type.name,
-                        "encVersion" to "ecdh-v1",
-                        "targetPlatform" to "web",
-                        "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
-                        "ciphertext" to webCipher,
-                        "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
-                        "createdAt" to entity.timestamp,
-                        "expiresAt" to entity.expiresAt
-                    )
-                    db.collection("relay").document("${entity.id}_w").set(webRelayDoc).await()
-                }
-                if (webSend.isSuccess) {
-                    anySaved = true
-                } else {
-                    lastError = webSend.exceptionOrNull()?.message ?: "Web fallback relay write failed."
-                    Log.e(TAG, "Web fallback relay send failed: $lastError")
-                }
-            }
-        }
-
-        if (!anySaved) {
-            messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
-            _lastSendError.value = lastError ?: "Partner has no encryption key yet — ask partner to open ChatMate."
-            return
-        }
-
-        _lastSendError.value = null
-        messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
-
-        // Option B: write 1 lean E2EE copy to permanent `history/{id}` so all devices stay synced forever
-        if (historyCrypto.hasKey()) {
-            runCatching {
-                val leanPayload = payload.copy(thumbnailBase64 = null, mediaKeyBase64 = null, mediaObjectPath = null)
-                val ct = historyCrypto.encrypt(leanPayload.toJsonString(), entity.id)
-                db.collection("history").document(entity.id).set(
-                    mapOf(
-                        "id" to entity.id,
-                        "senderUid" to myUid,
-                        "type" to payload.type.name,
-                        "createdAt" to entity.timestamp,
-                        "updatedAt" to System.currentTimeMillis(),
-                        "isDeleted" to false,
-                        "ciphertext" to ct
-                    )
-                ).await()
-                quotaTracker.recordWrites(1)
-            }.onFailure { err ->
-                Log.w(TAG, "History write failed: ${err.message}")
-            }
-        }
-
-        // 2c. Only fan out relay self-sync copies when Option B Cloud History is NOT enabled
-        // (when Cloud History IS enabled, `history/{id}` already syncs ALL devices in 1 write!)
-        if (!historyCrypto.hasKey()) {
-            runCatching {
-                val ownTargets = cachedOwnWebDevices
-                ownTargets.forEach { (devId, pubKey) ->
-                    runCatching {
-                        val selfCipher = ecdhBridge.encrypt(
-                            plaintextJson = payload.toJsonString(),
-                            peerPublicKeySpkiBase64 = pubKey,
-                            messageId = entity.id
-                        )
-                        val selfRelayDoc = hashMapOf(
-                            "id" to entity.id,
-                            "senderUid" to myUid,
-                            "recipientUid" to myUid,
-                            "type" to payload.type.name,
-                            "encVersion" to "ecdh-v1",
-                            "isSelfSync" to true,
-                            "targetPlatform" to "web",
-                            "targetDeviceId" to devId,
-                            "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
-                            "ciphertext" to selfCipher,
-                            "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
-                            "createdAt" to entity.timestamp,
-                            "expiresAt" to entity.expiresAt
-                        )
-                        db.collection("relay").document("${entity.id}_self_w_$devId").set(selfRelayDoc).await()
-                        quotaTracker.recordWrites(1)
-                    }
-                }
-            }
-        }
-
-        // 3. Trigger contentless high-priority FCM push via Supabase Edge Function (best-effort).
-        val pushToken = idToken ?: runCatching {
-            auth?.currentUser?.getIdToken(false)?.await()?.token
-        }.getOrNull()
-        if (pushToken != null) {
-            pushClient.notifyNewMessage(pushToken, partnerUid).onFailure { err ->
-                Log.w(TAG, err.message ?: "Push trigger failed")
-            }
-        }
+        // Never fall back to dead Firestore or ask for a Sync Passphrase â€” message stays PENDING and auto-sends once relay connects!
+        _lastSendError.value = "Connecting to Cloudflare relay â€” message will send automatically."
+        return
     }
+
+
 
     private suspend fun handleIncomingRelayDoc(
         myUid: String,

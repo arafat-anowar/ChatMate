@@ -70,6 +70,7 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         // (unless the app itself launched the camera, picker, or permission dialog).
         lockManager.onAppBackgrounded(isLoggedIn = repository.isLoggedIn())
         if (repository.isLoggedIn()) {
+            repository.markAppForeground(false)
             repository.setPresence(online = false, typing = false)
         }
     }
@@ -78,6 +79,7 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         repository.refreshNetworkState()
         updateManager.startListening()
         if (repository.isLoggedIn()) {
+            repository.markAppForeground(true)
             repository.setPresence(online = true, typing = false)
             repository.syncFcmTokenIfNeeded()
         }

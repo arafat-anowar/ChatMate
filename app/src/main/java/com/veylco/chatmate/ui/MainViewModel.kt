@@ -868,10 +868,20 @@ class MainViewModel(
     fun decryptVoiceFile(message: ChatMessage): File? = repository.decryptMediaForViewing(message)
 
     fun showSafetyCode() {
+        val cached = repository.getSafetyCode()
         _chatState.value = _chatState.value.copy(
             safetyCodeDialogVisible = true,
-            safetyCode = repository.getSafetyCode()
+            safetyCode = cached
         )
+        if (cached == null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.refreshDevicesForSafetyCode()
+                val updated = repository.getSafetyCode()
+                if (updated != null) {
+                    _chatState.value = _chatState.value.copy(safetyCode = updated)
+                }
+            }
+        }
     }
 
     fun dismissSafetyCode() {

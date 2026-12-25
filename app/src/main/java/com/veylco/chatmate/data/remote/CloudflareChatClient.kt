@@ -55,6 +55,14 @@ data class CfRelayEvent(
     val createdAt: Long
 )
 
+data class CfPollResult(
+    val envelopes: List<CfRelayEnvelope>,
+    val events: List<CfRelayEvent>,
+    val partner: CfPartnerPresence?,
+    val selfDisplayName: String? = null,
+    val selfPhotoBase64: String? = null
+)
+
 data class CfPartnerPresence(
     val online: Boolean,
     val lastSeen: Long,
@@ -267,6 +275,73 @@ class CloudflareChatClient(
                             )
                         }
                     }
+                }
+            }
+        }
+
+    suspend fun pollAll(deviceId: String, idToken: String): Result<CfPollResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/poll?deviceId=$deviceId")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF poll HTTP ${resp.code}")
+                    val obj = JSONObject(resp.body.string())
+                    val envArr = obj.optJSONArray("envelopes") ?: JSONArray()
+                    val envs = buildList(envArr.length()) {
+                        for (i in 0 until envArr.length()) {
+                            val r = envArr.getJSONObject(i)
+                            add(
+                                CfRelayEnvelope(
+                                    id = r.optString("id"),
+                                    logicalId = r.optString("logicalId"),
+                                    senderUid = r.optString("senderUid"),
+                                    recipientUid = r.optString("recipientUid"),
+                                    targetDeviceId = r.optString("targetDeviceId"),
+                                    isSelfSync = r.optBoolean("isSelfSync", false),
+                                    type = r.optString("type", "TEXT"),
+                                    senderPubKey = r.optString("senderPubKey"),
+                                    ciphertext = r.optString("ciphertext"),
+                                    mediaObjectPath = r.optString("mediaObjectPath", ""),
+                                    createdAt = r.optLong("createdAt", 0L),
+                                    expiresAt = r.optLong("expiresAt", 0L)
+                                )
+                            )
+                        }
+                    }
+                    val evArr = obj.optJSONArray("events") ?: JSONArray()
+                    val evs = buildList(evArr.length()) {
+                        for (i in 0 until evArr.length()) {
+                            val r = evArr.getJSONObject(i)
+                            val idsArr = r.optJSONArray("messageIds") ?: JSONArray()
+                            val msgIds = buildList(idsArr.length()) {
+                                for (j in 0 until idsArr.length()) add(idsArr.optString(j))
+                            }.filter { it.isNotBlank() }
+                            add(
+                                CfRelayEvent(
+                                    id = r.optString("id"),
+                                    senderUid = r.optString("senderUid"),
+                                    recipientUid = r.optString("recipientUid"),
+                                    targetDeviceId = r.optString("targetDeviceId"),
+                                    eventType = r.optString("eventType"),
+                                    messageIds = msgIds,
+                                    isSelfSync = r.optBoolean("isSelfSync", false),
+                                    createdAt = r.optLong("createdAt", 0L)
+                                )
+                            )
+                        }
+                    }
+                    val selfObj = obj.optJSONObject("self")
+                    CfPollResult(
+                        envelopes = envs,
+                        events = evs,
+                        partner = parsePartnerPresence(obj.optJSONObject("partner")),
+                        selfDisplayName = selfObj?.optString("displayName")?.takeIf { it.isNotBlank() },
+                        selfPhotoBase64 = selfObj?.optString("photoBase64")?.takeIf { it.isNotBlank() }
+                    )
                 }
             }
         }

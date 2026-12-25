@@ -137,10 +137,6 @@ fun SettingsScreen(
 
     BackHandler(onBack = onBack)
 
-    LaunchedEffect(Unit) {
-        onRunDiagnostics()
-    }
-
     val avatarBitmap = remember(myProfile.photoBase64) {
         myProfile.photoBase64?.let { b64 ->
             runCatching {
@@ -211,7 +207,7 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf("All", "Status", "Profile", "Security", "Backup").forEach { label ->
+            listOf("All", "Profile", "Security", "Backup").forEach { label ->
                 val selected = activeTab == label
                 Box(
                     modifier = Modifier
@@ -289,120 +285,6 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            // Connection & Sync Status Card
-            if (activeTab == "All" || activeTab == "Status") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SectionHeader("CONNECTION & SYNC STATUS")
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(ChatMateColors.Accent.copy(alpha = 0.16f))
-                            .border(1.dp, ChatMateColors.AccentBright.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                            .clickable(enabled = !checkingDiagnostics, onClick = onRunDiagnostics)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Run check",
-                            tint = ChatMateColors.AccentBright,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = if (checkingDiagnostics) "Checking…" else "Run check",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = ChatMateColors.AccentBright
-                        )
-                    }
-                }
-                SectionCard {
-                    if (syncDiagnostics == null) {
-                        Text(
-                            text = "Running live diagnostics…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ChatMateColors.TextHint,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    } else {
-                        syncDiagnostics.items.forEachIndexed { idx, item ->
-                            if (idx > 0) {
-                                HorizontalDivider(
-                                    color = ChatMateColors.BorderSubtle,
-                                    modifier = Modifier.padding(horizontal = 16.dp)
-                                )
-                            }
-                            val dotColor = when (item.state) {
-                                SyncCheckState.OK -> Color(0xFF3DDC84)
-                                SyncCheckState.WARN -> Color(0xFFF7C948)
-                                SyncCheckState.ERROR -> ChatMateColors.Danger
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(9.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = item.label,
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                        color = ChatMateColors.TextPrimary
-                                    )
-                                    Text(
-                                        text = item.detail,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = ChatMateColors.TextHint
-                                    )
-                                }
-                            }
-                        }
-                        HorizontalDivider(
-                            color = ChatMateColors.BorderSubtle,
-                            modifier = Modifier.padding(horizontal = 16.dp)
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color.White.copy(alpha = 0.06f))
-                                    .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(999.dp))
-                                    .clickable(onClick = onCleanOldDevices)
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    text = "Clean old devices",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = ChatMateColors.TextHint
-                                )
-                            }
-                            Text(
-                                text = "Last checked ${SimpleDateFormat("h:mm:ss a", Locale.getDefault()).format(Date(syncDiagnostics.checkedAt))}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ChatMateColors.TextHint
-                            )
-                        }
-                    }
-                }
-            }
-
             // Profile Card
             if (activeTab == "All" || activeTab == "Profile") {
             SectionHeader("PROFILE")
@@ -578,7 +460,7 @@ fun SettingsScreen(
             }
 
             // Linked Devices (opens dedicated sleek LinkedDevicesScreen)
-            if (activeTab == "All" || activeTab == "Security" || activeTab == "Status") {
+            if (activeTab == "All" || activeTab == "Security") {
                 SectionHeader("LINKED DEVICES")
                 SectionCard {
                     SettingsRow(
@@ -588,59 +470,6 @@ fun SettingsScreen(
                         tint = ChatMateColors.AccentBright,
                         onClick = onLinkDeviceQr
                     )
-                }
-            }
-
-            // Cloud History Sync (Option B)
-            if (activeTab == "All" || activeTab == "Backup") {
-                SectionHeader("CLOUD HISTORY SYNC (OPTION B · E2EE)")
-                SectionCard {
-                    SettingsRow(
-                        icon = Icons.Filled.Security,
-                        title = if (historySyncEnabled) "Cloud Sync Active" else "Enable Cloud History Sync",
-                        subtitle = if (historySyncEnabled) {
-                            "Every text message syncs permanently in Firestore (E2EE)"
-                        } else {
-                            "Use the same passphrase on Android & Web (~10–13 lakh msgs free)"
-                        },
-                        tint = if (historySyncEnabled) Color(0xFF3DDC84) else ChatMateColors.Accent,
-                        onClick = { if (!historySyncEnabled) showSyncPassDialog = true else onUploadLocalHistory() }
-                    )
-                    if (historySyncEnabled) {
-                        if (com.veylco.chatmate.config.AppConfig.isR2Configured) {
-                            HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
-                            SettingsRow(
-                                icon = Icons.Filled.CloudUpload,
-                                title = "Archive all to Cloudflare R2 (1 write)",
-                                subtitle = "GZIP + E2EE single-file sync (saves Firestore quota)",
-                                tint = ChatMateColors.Accent,
-                                onClick = onArchiveToR2
-                            )
-                            HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
-                            SettingsRow(
-                                icon = Icons.Filled.CloudDownload,
-                                title = "Restore archive from Cloudflare R2",
-                                subtitle = "Download & decrypt Instagram/chat archive in seconds",
-                                tint = Color(0xFF3DDC84),
-                                onClick = onRestoreFromR2
-                            )
-                        }
-                        HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
-                        SettingsRow(
-                            icon = Icons.Filled.CloudUpload,
-                            title = "Upload local messages to Firestore",
-                            subtitle = "Back up existing & imported messages (uses daily writes)",
-                            onClick = onUploadLocalHistory
-                        )
-                        HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
-                        SettingsRow(
-                            icon = Icons.Filled.Close,
-                            title = "Disable Cloud Sync on this phone",
-                            subtitle = "Local chats stay safe on device",
-                            tint = ChatMateColors.TextHint,
-                            onClick = onDisableHistorySync
-                        )
-                    }
                 }
             }
 
