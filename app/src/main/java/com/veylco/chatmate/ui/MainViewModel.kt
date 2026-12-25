@@ -11,6 +11,7 @@ import com.veylco.chatmate.data.ChatRepository
 import com.veylco.chatmate.data.InstagramImporter
 import com.veylco.chatmate.data.MyProfile
 import com.veylco.chatmate.data.PartnerPresence
+import com.veylco.chatmate.data.SyncDiagnostics
 import com.veylco.chatmate.data.model.ChatMessage
 import com.veylco.chatmate.data.model.MessageType
 import com.veylco.chatmate.data.model.ReplyReference
@@ -101,6 +102,24 @@ class MainViewModel(
 
     private val _chatState = MutableStateFlow(ChatUiState())
     val chatState: StateFlow<ChatUiState> = _chatState.asStateFlow()
+
+    private val _syncDiagnostics = MutableStateFlow<SyncDiagnostics?>(null)
+    val syncDiagnostics: StateFlow<SyncDiagnostics?> = _syncDiagnostics.asStateFlow()
+
+    private val _checkingDiagnostics = MutableStateFlow(false)
+    val checkingDiagnostics: StateFlow<Boolean> = _checkingDiagnostics.asStateFlow()
+
+    fun runSyncDiagnostics() {
+        if (_checkingDiagnostics.value) return
+        viewModelScope.launch {
+            _checkingDiagnostics.value = true
+            try {
+                _syncDiagnostics.value = repository.runSyncDiagnostics()
+            } finally {
+                _checkingDiagnostics.value = false
+            }
+        }
+    }
 
     /**
      * Only exposes decrypted PagingData while the app is unlocked.

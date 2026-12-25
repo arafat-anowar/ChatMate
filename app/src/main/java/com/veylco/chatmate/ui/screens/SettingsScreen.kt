@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.FavoriteBorder
@@ -61,6 +62,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +70,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -76,6 +79,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.veylco.chatmate.data.MyProfile
+import com.veylco.chatmate.data.SyncCheckState
+import com.veylco.chatmate.data.SyncDiagnostics
 import com.veylco.chatmate.security.SecuritySettings
 import com.veylco.chatmate.ui.SettingsUiState
 import com.veylco.chatmate.ui.theme.ChatMateColors
@@ -88,6 +93,9 @@ fun SettingsScreen(
     myProfile: MyProfile,
     securitySettings: SecuritySettings,
     uiState: SettingsUiState,
+    syncDiagnostics: SyncDiagnostics?,
+    checkingDiagnostics: Boolean,
+    onRunDiagnostics: () -> Unit,
     onBack: () -> Unit,
     onPickProfilePhoto: () -> Unit,
     onRemoveProfilePhoto: () -> Unit,
@@ -115,6 +123,10 @@ fun SettingsScreen(
     var activeTab by remember { mutableStateOf("All") }
 
     BackHandler(onBack = onBack)
+
+    LaunchedEffect(Unit) {
+        onRunDiagnostics()
+    }
 
     val avatarBitmap = remember(myProfile.photoBase64) {
         myProfile.photoBase64?.let { b64 ->
@@ -186,7 +198,7 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf("All", "Profile", "Security", "Backup").forEach { label ->
+            listOf("All", "Status", "Profile", "Security", "Backup").forEach { label ->
                 val selected = activeTab == label
                 Box(
                     modifier = Modifier
@@ -264,6 +276,102 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
+            // Connection & Sync Status Card
+            if (activeTab == "All" || activeTab == "Status") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionHeader("CONNECTION & SYNC STATUS")
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ChatMateColors.Accent.copy(alpha = 0.16f))
+                            .border(1.dp, ChatMateColors.AccentBright.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                            .clickable(enabled = !checkingDiagnostics, onClick = onRunDiagnostics)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Run check",
+                            tint = ChatMateColors.AccentBright,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = if (checkingDiagnostics) "Checking…" else "Run check",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = ChatMateColors.AccentBright
+                        )
+                    }
+                }
+                SectionCard {
+                    if (syncDiagnostics == null) {
+                        Text(
+                            text = "Running live diagnostics…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatMateColors.TextHint,
+                            modifier = Modifier.padding(16.dp)
+                        )
+                    } else {
+                        syncDiagnostics.items.forEachIndexed { idx, item ->
+                            if (idx > 0) {
+                                HorizontalDivider(
+                                    color = ChatMateColors.BorderSubtle,
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+                            val dotColor = when (item.state) {
+                                SyncCheckState.OK -> Color(0xFF3DDC84)
+                                SyncCheckState.WARN -> Color(0xFFF7C948)
+                                SyncCheckState.ERROR -> ChatMateColors.Danger
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.label,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = ChatMateColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = item.detail,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ChatMateColors.TextHint
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(
+                            color = ChatMateColors.BorderSubtle,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
+                        Text(
+                            text = "Last checked ${SimpleDateFormat("h:mm:ss a", Locale.getDefault()).format(Date(syncDiagnostics.checkedAt))}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ChatMateColors.TextHint,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.End
+                        )
+                    }
+                }
+            }
+
             // Profile Card
             if (activeTab == "All" || activeTab == "Profile") {
             SectionHeader("PROFILE")

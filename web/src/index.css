@@ -135,6 +135,15 @@ button:disabled {
   animation: skeletonShimmer 1.35s ease-in-out infinite;
 }
 
+@keyframes spinIcon {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: spinIcon 0.9s linear infinite;
+}
+
 @keyframes pulseDot {
   0%, 100% {
     box-shadow: 0 0 0 0 rgba(61, 220, 132, 0.55);

@@ -62,3 +62,14 @@ export interface BackupMetadata {
   lastBackupSizeBytes: number;
   lastBackupMessageCount: number;
 }
+
+export interface SyncCheckItem {
+  label: string;
+  state: 'ok' | 'warn' | 'error';
+  detail: string;
+}
+
+export interface SyncDiagnostics {
+  checkedAt: number;
+  items: SyncCheckItem[];
+}

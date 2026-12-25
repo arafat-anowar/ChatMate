@@ -1256,11 +1256,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             ) : msg.status === 'UPLOADING' ? (
                               <Clock size={12} />
                             ) : msg.status === 'SENT' ? (
-                              <Check size={12} />
+                              <Check size={13} color="#9FA3AD" />
                             ) : msg.status === 'DELIVERED' ? (
-                              <CheckCheck size={12} />
+                              <CheckCheck size={13} color="#9FA3AD" />
                             ) : msg.status === 'SEEN' ? (
-                              <CheckCheck size={12} color="#706bf5" />
+                              <CheckCheck size={13} color="#34B7F1" />
                             ) : null}
                           </>
                         )}

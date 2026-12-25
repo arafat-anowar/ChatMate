@@ -1,5 +1,6 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Camera,
   ChevronRight,
@@ -10,11 +11,12 @@ import {
   Lock,
   LogOut,
   Mail,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   User,
 } from 'lucide-react';
-import { BackupMetadata, MyProfile } from '../types';
+import { BackupMetadata, MyProfile, SyncDiagnostics } from '../types';
 import { WebSecuritySettings } from '../lib/security';
 import { ProfilePhotoCropModal } from './ProfilePhotoCropModal';
 
@@ -24,6 +26,9 @@ interface SettingsModalProps {
   backupMeta: BackupMetadata | null;
   statusMessage: string | null;
   statusError: boolean;
+  syncDiagnostics: SyncDiagnostics | null;
+  checkingDiagnostics: boolean;
+  onRunDiagnostics: () => Promise<void>;
   onClose: () => void;
   onSavePhoto: (base64Jpeg: string) => Promise<void>;
   onRemovePhoto: () => Promise<void>;
@@ -38,7 +43,7 @@ interface SettingsModalProps {
   onSignOut: () => void;
 }
 
-type SettingsTab = 'all' | 'profile' | 'security' | 'backup';
+type SettingsTab = 'all' | 'status' | 'profile' | 'security' | 'backup';
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   myProfile,
@@ -46,6 +51,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   backupMeta,
   statusMessage,
   statusError,
+  syncDiagnostics,
+  checkingDiagnostics,
+  onRunDiagnostics,
   onClose,
   onSavePhoto,
   onRemovePhoto,
@@ -107,14 +115,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: 'all', label: 'All' },
+    { id: 'status', label: 'Status' },
     { id: 'profile', label: 'Profile' },
     { id: 'security', label: 'Security' },
     { id: 'backup', label: 'Backup' },
   ];
 
+  const showStatusSection = tab === 'all' || tab === 'status';
   const showProfileSection = tab === 'all' || tab === 'profile';
   const showSecuritySection = tab === 'all' || tab === 'security';
   const showBackupSection = tab === 'all' || tab === 'backup';
+
+  useEffect(() => {
+    void onRunDiagnostics();
+  }, []);
 
   return (
     <div className="workspace-root" style={{ justifyContent: 'center' }}>
@@ -211,6 +225,88 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             gap: '16px',
           }}
         >
+          {showStatusSection && (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: '4px' }}>
+                {sectionLabel('CONNECTION & SYNC STATUS')}
+                <button
+                  type="button"
+                  disabled={checkingDiagnostics}
+                  onClick={() => void onRunDiagnostics()}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    fontSize: '12px',
+                    fontWeight: 500,
+                    color: 'var(--accent-bright)',
+                    padding: '4px 10px',
+                    borderRadius: '999px',
+                    background: 'rgba(82,79,226,0.14)',
+                    border: '1px solid rgba(112,107,245,0.28)',
+                  }}
+                >
+                  <RefreshCw size={12} className={checkingDiagnostics ? 'spin' : undefined} />
+                  {checkingDiagnostics ? 'Checking…' : 'Run check'}
+                </button>
+              </div>
+              <div style={cardStyle}>
+                {!syncDiagnostics ? (
+                  <div style={{ padding: '16px', fontSize: '13px', color: 'var(--hint)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Activity size={16} /> Running diagnostics…
+                  </div>
+                ) : (
+                  <>
+                    {syncDiagnostics.items.map((item, idx) => {
+                      const dotColor =
+                        item.state === 'ok'
+                          ? '#3ddc84'
+                          : item.state === 'warn'
+                            ? '#f7c948'
+                            : '#ff5c5c';
+                      return (
+                        <React.Fragment key={item.label}>
+                          {idx > 0 && divider}
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '12px',
+                              padding: '12px 16px',
+                            }}
+                          >
+                            <span
+                              style={{
+                                width: '9px',
+                                height: '9px',
+                                borderRadius: '50%',
+                                background: dotColor,
+                                boxShadow: `0 0 8px ${dotColor}80`,
+                                flexShrink: 0,
+                              }}
+                            />
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--text)' }}>
+                                {item.label}
+                              </div>
+                              <div style={{ fontSize: '12px', color: 'var(--hint)', wordBreak: 'break-word' }}>
+                                {item.detail}
+                              </div>
+                            </div>
+                          </div>
+                        </React.Fragment>
+                      );
+                    })}
+                    {divider}
+                    <div style={{ padding: '9px 16px', fontSize: '11px', color: 'var(--hint)', textAlign: 'right' }}>
+                      Last checked {new Date(syncDiagnostics.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                    </div>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+
           {showProfileSection && (
             <>
               {sectionLabel('PROFILE')}

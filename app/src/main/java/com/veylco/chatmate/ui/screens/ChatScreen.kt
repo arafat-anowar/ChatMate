@@ -243,6 +243,9 @@ fun ChatScreen(
         if (newestMessageId != null && (newestIsMine || listState.firstVisibleItemIndex <= 2)) {
             listState.animateScrollToItem(0)
         }
+        if (newestMessageId != null && !newestIsMine) {
+            onChatVisible()
+        }
     }
     LaunchedEffect(partnerPresence.typing) {
         if (partnerPresence.typing && listState.firstVisibleItemIndex <= 1) {
@@ -1782,20 +1785,20 @@ private fun MessageBubbleRow(
                                 MessageStatus.SENT -> Icon(
                                     Icons.Filled.Check,
                                     contentDescription = "Sent",
-                                    tint = ChatMateColors.TextHint,
-                                    modifier = Modifier.size(13.dp)
+                                    tint = Color(0xFF9FA3AD),
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 MessageStatus.DELIVERED -> Icon(
                                     Icons.Filled.DoneAll,
                                     contentDescription = "Delivered",
-                                    tint = ChatMateColors.TextHint,
-                                    modifier = Modifier.size(13.dp)
+                                    tint = Color(0xFF9FA3AD),
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 MessageStatus.SEEN -> Icon(
                                     Icons.Filled.DoneAll,
                                     contentDescription = "Seen",
-                                    tint = ChatMateColors.Accent,
-                                    modifier = Modifier.size(13.dp)
+                                    tint = Color(0xFF34B7F1),
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 MessageStatus.FAILED -> Row(
                                     modifier = Modifier.clickable(onClick = onRetryClick),

@@ -37,6 +37,9 @@ interface MessageDao {
     @Query("UPDATE messages SET status = :status WHERE id = :id AND status != 'DELETED'")
     suspend fun updateStatusIfNotDeleted(id: String, status: String)
 
+    @Query("UPDATE messages SET status = 'DELIVERED' WHERE id = :id AND status NOT IN ('DELETED', 'SEEN')")
+    suspend fun markDeliveredIfNotSeenOrDeleted(id: String)
+
     @Query("UPDATE messages SET status = 'FAILED' WHERE status IN ('PENDING', 'UPLOADING') AND expires_at < :now")
     suspend fun markExpiredAsFailed(now: Long)
 

@@ -157,6 +157,8 @@ class MainActivity : FragmentActivity() {
                 val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
                 val securitySettings by viewModel.securitySettings.collectAsState()
                 val settingsState by viewModel.settingsState.collectAsState()
+                val syncDiagnostics by viewModel.syncDiagnostics.collectAsState()
+                val checkingDiagnostics by viewModel.checkingDiagnostics.collectAsState()
                 val myProfile by viewModel.myProfile.collectAsState()
                 val loginState by viewModel.loginState.collectAsState()
                 val chatState by viewModel.chatState.collectAsState()
@@ -193,6 +195,9 @@ class MainActivity : FragmentActivity() {
                             myProfile = myProfile,
                             securitySettings = securitySettings,
                             uiState = settingsState,
+                            syncDiagnostics = syncDiagnostics,
+                            checkingDiagnostics = checkingDiagnostics,
+                            onRunDiagnostics = viewModel::runSyncDiagnostics,
                             onBack = viewModel::closeSettings,
                             onPickProfilePhoto = ::onProfilePhotoRequested,
                             onRemoveProfilePhoto = viewModel::removeProfilePhoto,

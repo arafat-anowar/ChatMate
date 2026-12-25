@@ -26,7 +26,7 @@ import {
   verifyWebPin,
   WebSecuritySettings,
 } from './lib/security';
-import { BackupMetadata, MyProfile, PartnerPresence, ReplyReference, StoredMessage } from './types';
+import { BackupMetadata, MyProfile, PartnerPresence, ReplyReference, StoredMessage, SyncCheckItem, SyncDiagnostics } from './types';
 import { LoginScreen } from './components/LoginScreen';
 import { LockScreen } from './components/LockScreen';
 import { ChatView } from './components/ChatView';
@@ -58,6 +58,8 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [backupMeta, setBackupMeta] = useState<BackupMetadata | null>(() => loadBackupMeta());
   const [sendError, setSendError] = useState<{ text: string; id: number } | null>(null);
+  const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostics | null>(null);
+  const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
 
   const typingActiveRef = useRef(false);
   const lastTypingSentRef = useRef(0);
@@ -425,15 +427,16 @@ export const App: React.FC = () => {
 
         if (eventType === 'DELIVERED' || eventType === 'SEEN') {
           setMessages((prev) =>
-            prev.map((m) =>
-              m.id === messageId && m.status !== 'DELETED'
-                ? { ...m, status: eventType as StoredMessage['status'] }
-                : m
-            )
+            prev.map((m) => {
+              if (m.id !== messageId || m.status === 'DELETED') return m;
+              // Never downgrade an already SEEN message back to DELIVERED
+              if (eventType === 'DELIVERED' && m.status === 'SEEN') return m;
+              return { ...m, status: eventType as StoredMessage['status'] };
+            })
           );
           const all = await getAllMessages();
           const found = all.find((m) => m.id === messageId);
-          if (found && !found.isDeleted) {
+          if (found && !found.isDeleted && !(eventType === 'DELIVERED' && found.status === 'SEEN')) {
             await putMessage({ ...found, status: eventType as StoredMessage['status'] });
           }
         } else if (eventType === 'DELETE') {
@@ -896,6 +899,55 @@ export const App: React.FC = () => {
     retryPendingRef.current = retryPendingMessage;
   }, [retryPendingMessage]);
 
+  // Automatically mark incoming DELIVERED messages as SEEN when chat is visible & unlocked
+  const sendSeenReceipts = useCallback(async () => {
+    if (!uid || !db || isDemoMode || isLocked || settingsOpen) return;
+    if (document.visibilityState !== 'visible') return;
+    const pUid = partnerUidFor(uid);
+    if (!pUid) return;
+    const unseen = messagesRef.current.filter(
+      (m) => m.senderUid !== uid && !m.isDeleted && m.status === 'DELIVERED'
+    );
+    if (unseen.length === 0) return;
+
+    const unseenIds = new Set(unseen.map((m) => m.id));
+    setMessages((prev) =>
+      prev.map((m) => (unseenIds.has(m.id) ? { ...m, status: 'SEEN' } : m))
+    );
+    const now = Date.now();
+    const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
+    const updatedList = unseen.map((m) => ({ ...m, status: 'SEEN' as const }));
+    await putMessages(updatedList).catch(() => undefined);
+    await Promise.allSettled(
+      unseen.map((m) => {
+        const eid = `${m.id}_SEEN_${getWebDeviceId()}`;
+        return setDoc(doc(db!, 'events', eid), {
+          id: eid,
+          senderUid: uid,
+          recipientUid: pUid,
+          messageId: m.id,
+          eventType: 'SEEN',
+          createdAt: now,
+          expiresAt,
+        });
+      })
+    );
+  }, [uid, isDemoMode, isLocked, settingsOpen]);
+
+  useEffect(() => {
+    void sendSeenReceipts();
+  }, [messages.length, isLocked, settingsOpen, sendSeenReceipts]);
+
+  useEffect(() => {
+    const onVisSeen = () => {
+      if (document.visibilityState === 'visible') {
+        void sendSeenReceipts();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisSeen);
+    return () => document.removeEventListener('visibilitychange', onVisSeen);
+  }, [sendSeenReceipts]);
+
   const hasPartnerKey = Boolean(
     partnerPresence.ecdhPublicKey ||
       partnerPresence.webEcdhPublicKey ||
@@ -997,6 +1049,130 @@ export const App: React.FC = () => {
     setStatusMessage(msg);
     setStatusError(isErr);
   };
+
+  const runSyncDiagnostics = useCallback(async () => {
+    setCheckingDiagnostics(true);
+    try {
+      const items: SyncCheckItem[] = [];
+      const now = Date.now();
+      const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+
+      items.push({
+        label: 'Internet',
+        state: navigator.onLine ? 'ok' : 'error',
+        detail: navigator.onLine ? 'Connected' : 'Offline',
+      });
+
+      if (isDemoMode) {
+        items.push({
+          label: 'Mode',
+          state: 'warn',
+          detail: 'Local Demo Preview (no Firebase)',
+        });
+        setSyncDiagnostics({ checkedAt: now, items });
+        return;
+      }
+
+      const signedIn = Boolean(uid && auth?.currentUser && db);
+      items.push({
+        label: 'Firebase Auth',
+        state: signedIn ? 'ok' : 'error',
+        detail: signedIn ? 'Signed in & authorized' : 'Not connected',
+      });
+
+      const pUid = uid ? partnerUidFor(uid) : null;
+      if (db && uid && pUid) {
+        try {
+          const [selfSnap, partnerSnap] = await Promise.all([
+            getDoc(doc(db, 'users', uid)),
+            getDoc(doc(db, 'users', pUid)),
+          ]);
+
+          const pData = partnerSnap.exists() ? partnerSnap.data() : {};
+          const pAndroid = Boolean(pData.ecdhPublicKey || pData.publicKey);
+          const pWebMap = (pData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || {};
+          const pWebCount = Object.values(pWebMap).filter(
+            (v) => Boolean(v?.pubKey) && (!v?.updatedAt || Number(v.updatedAt) >= cutoff)
+          ).length;
+
+          items.push({
+            label: 'Partner Android Key',
+            state: pData.ecdhPublicKey ? 'ok' : pAndroid ? 'warn' : 'error',
+            detail: pData.ecdhPublicKey
+              ? 'Ready (Web ↔ Android)'
+              : pAndroid
+                ? 'Old app key only — update app'
+                : 'Missing — ask partner to open app',
+          });
+          items.push({
+            label: 'Partner Web Browsers',
+            state: pWebCount > 0 || pData.webEcdhPublicKey ? 'ok' : 'warn',
+            detail: pWebCount > 0 ? `${pWebCount} active device(s)` : pData.webEcdhPublicKey ? '1 legacy browser' : 'None yet',
+          });
+
+          const sData = selfSnap.exists() ? selfSnap.data() : {};
+          const sWebMap = (sData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || {};
+          const sWebCount = Object.values(sWebMap).filter(
+            (v) => Boolean(v?.pubKey) && (!v?.updatedAt || Number(v.updatedAt) >= cutoff)
+          ).length;
+          items.push({
+            label: 'Self-Sync Devices',
+            state: sData.ecdhPublicKey || sWebCount > 1 ? 'ok' : 'warn',
+            detail: `${sData.ecdhPublicKey ? 'Android OK' : 'No Android'} · ${sWebCount} Web`,
+          });
+        } catch (err) {
+          items.push({
+            label: 'Firestore Users',
+            state: 'error',
+            detail: err instanceof Error ? err.message : 'Read failed',
+          });
+        }
+
+        try {
+          await getDoc(doc(db, 'appConfig', 'update'));
+          items.push({
+            label: 'Firestore Rules (appConfig)',
+            state: 'ok',
+            detail: 'Readable (rules updated)',
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Read denied';
+          items.push({
+            label: 'Firestore Rules (appConfig)',
+            state: 'warn',
+            detail: msg.includes('permission') ? 'PERMISSION_DENIED — update rules' : msg,
+          });
+        }
+      }
+
+      items.push({
+        label: 'Supabase Storage',
+        state: isSupabaseConfigured() ? 'ok' : 'warn',
+        detail: isSupabaseConfigured() ? 'Configured for media' : 'Not configured in env',
+      });
+
+      const pendingCount = messagesRef.current.filter(
+        (m) => m.senderUid === uid && !m.isDeleted && m.status === 'PENDING'
+      ).length;
+      items.push({
+        label: 'Pending Queue',
+        state: pendingCount === 0 ? 'ok' : 'warn',
+        detail: pendingCount === 0 ? 'All messages sent' : `${pendingCount} message(s) pending`,
+      });
+
+      if (sendError?.text) {
+        items.push({
+          label: 'Last Send Error',
+          state: 'error',
+          detail: sendError.text,
+        });
+      }
+
+      setSyncDiagnostics({ checkedAt: now, items });
+    } finally {
+      setCheckingDiagnostics(false);
+    }
+  }, [uid, isDemoMode, sendError]);
 
   if (!authReady) {
     return (
@@ -1147,6 +1323,9 @@ export const App: React.FC = () => {
         backupMeta={backupMeta}
         statusMessage={statusMessage}
         statusError={statusError}
+        syncDiagnostics={syncDiagnostics}
+        checkingDiagnostics={checkingDiagnostics}
+        onRunDiagnostics={runSyncDiagnostics}
         onClose={() => {
           setSettingsOpen(false);
           setStatusMessage(null);

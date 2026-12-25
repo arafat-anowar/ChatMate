@@ -72,6 +72,19 @@ data class MyProfile(
     val photoBase64: String? = null
 )
 
+enum class SyncCheckState { OK, WARN, ERROR }
+
+data class SyncCheckItem(
+    val label: String,
+    val state: SyncCheckState,
+    val detail: String
+)
+
+data class SyncDiagnostics(
+    val checkedAt: Long,
+    val items: List<SyncCheckItem>
+)
+
 class ChatRepository(
     private val context: Context,
     private val messageDao: MessageDao,
@@ -110,6 +123,143 @@ class ChatRepository(
 
     fun clearLastSendError() {
         _lastSendError.value = null
+    }
+
+    suspend fun runSyncDiagnostics(): SyncDiagnostics {
+        val items = mutableListOf<SyncCheckItem>()
+        val now = System.currentTimeMillis()
+        val cutoff = now - 30L * 24L * 60L * 60L * 1000L
+
+        val connected = checkNetworkConnected()
+        _isOnline.value = connected
+        items += SyncCheckItem(
+            label = "Internet",
+            state = if (connected) SyncCheckState.OK else SyncCheckState.ERROR,
+            detail = if (connected) "Connected" else "Offline"
+        )
+
+        val uid = _currentUid.value
+        val db = firestore
+        val signedIn = !uid.isNullOrBlank() && auth?.currentUser != null && db != null
+        items += SyncCheckItem(
+            label = "Firebase Auth",
+            state = if (signedIn) SyncCheckState.OK else SyncCheckState.ERROR,
+            detail = if (signedIn) "Signed in & authorized" else "Not connected"
+        )
+
+        if (signedIn && uid != null && db != null) {
+            val partnerUid = AppConfig.partnerUidFor(uid)
+            if (partnerUid != null) {
+                runCatching {
+                    val selfSnap = db.collection("users").document(uid).get().await()
+                    val partnerSnap = db.collection("users").document(partnerUid).get().await()
+
+                    val pPub = partnerSnap.getString("publicKey")?.takeIf { it.isNotBlank() }
+                    val pEcdh = partnerSnap.getString("ecdhPublicKey")?.takeIf { it.isNotBlank() }
+                    items += SyncCheckItem(
+                        label = "Partner Android Key",
+                        state = when {
+                            pPub != null && pEcdh != null -> SyncCheckState.OK
+                            pPub != null || pEcdh != null -> SyncCheckState.WARN
+                            else -> SyncCheckState.ERROR
+                        },
+                        detail = when {
+                            pPub != null && pEcdh != null -> "Ready (Android + Web bridge)"
+                            pPub != null -> "Android Tink ready"
+                            pEcdh != null -> "ECDH bridge only"
+                            else -> "Missing — ask partner to open app"
+                        }
+                    )
+
+                    val pWebRaw = partnerSnap.get("webDevices") as? Map<*, *>
+                    val pWebCount = pWebRaw?.values?.count { entry ->
+                        val info = entry as? Map<*, *> ?: return@count false
+                        val pub = info["pubKey"] as? String
+                        val upd = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+                        !pub.isNullOrBlank() && (upd == 0L || upd >= cutoff)
+                    } ?: 0
+                    val hasLegacyWeb = !partnerSnap.getString("webEcdhPublicKey").isNullOrBlank()
+                    items += SyncCheckItem(
+                        label = "Partner Web Browsers",
+                        state = if (pWebCount > 0 || hasLegacyWeb) SyncCheckState.OK else SyncCheckState.WARN,
+                        detail = when {
+                            pWebCount > 0 -> "$pWebCount active device(s)"
+                            hasLegacyWeb -> "1 legacy browser"
+                            else -> "None yet"
+                        }
+                    )
+
+                    val sWebRaw = selfSnap.get("webDevices") as? Map<*, *>
+                    val sWebCount = sWebRaw?.values?.count { entry ->
+                        val info = entry as? Map<*, *> ?: return@count false
+                        val pub = info["pubKey"] as? String
+                        val upd = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+                        !pub.isNullOrBlank() && (upd == 0L || upd >= cutoff)
+                    } ?: 0
+                    val sEcdh = !selfSnap.getString("ecdhPublicKey").isNullOrBlank()
+                    items += SyncCheckItem(
+                        label = "Self-Sync Devices",
+                        state = if (sEcdh && sWebCount > 0) SyncCheckState.OK else SyncCheckState.WARN,
+                        detail = "${if (sEcdh) "Android OK" else "Android missing"} · $sWebCount Web"
+                    )
+                }.onFailure { err ->
+                    items += SyncCheckItem(
+                        label = "Firestore Users",
+                        state = SyncCheckState.ERROR,
+                        detail = err.message ?: "Read failed"
+                    )
+                }
+            }
+
+            runCatching {
+                db.collection("appConfig").document("update").get().await()
+                items += SyncCheckItem(
+                    label = "Firestore Rules (appConfig)",
+                    state = SyncCheckState.OK,
+                    detail = "Readable (rules updated)"
+                )
+            }.onFailure { err ->
+                val msg = err.message ?: "Read denied"
+                items += SyncCheckItem(
+                    label = "Firestore Rules (appConfig)",
+                    state = SyncCheckState.WARN,
+                    detail = if (msg.contains("PERMISSION_DENIED", ignoreCase = true)) {
+                        "PERMISSION_DENIED — publish updated rules"
+                    } else msg
+                )
+            }
+
+            val pendingCount = runCatching {
+                messageDao.getPendingOutgoing(uid, now).size
+            }.getOrDefault(0)
+            items += SyncCheckItem(
+                label = "Pending Queue",
+                state = if (pendingCount == 0) SyncCheckState.OK else SyncCheckState.WARN,
+                detail = if (pendingCount == 0) "All messages sent" else "$pendingCount message(s) pending"
+            )
+        }
+
+        items += SyncCheckItem(
+            label = "Supabase Storage",
+            state = if (AppConfig.isSupabaseConfigured) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = if (AppConfig.isSupabaseConfigured) "Configured for media" else "Not configured"
+        )
+        items += SyncCheckItem(
+            label = "Push Edge Function",
+            state = if (AppConfig.supabasePushFunctionUrl.isNotBlank()) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = if (AppConfig.supabasePushFunctionUrl.isNotBlank()) "URL configured" else "Not configured"
+        )
+
+        val err = _lastSendError.value
+        if (!err.isNullOrBlank()) {
+            items += SyncCheckItem(
+                label = "Last Send Error",
+                state = SyncCheckState.ERROR,
+                detail = err
+            )
+        }
+
+        return SyncDiagnostics(checkedAt = now, items = items)
     }
 
     private var relayListener: ListenerRegistration? = null
@@ -1067,7 +1217,7 @@ class ChatRepository(
         val isSelfSyncEvent = data["isSelfSync"] as? Boolean == true
 
         when (eventType) {
-            "DELIVERED" -> messageDao.updateStatusIfNotDeleted(messageId, MessageStatus.DELIVERED.name)
+            "DELIVERED" -> messageDao.markDeliveredIfNotSeenOrDeleted(messageId)
             "SEEN" -> messageDao.updateStatusIfNotDeleted(messageId, MessageStatus.SEEN.name)
             "DELETE" -> {
                 val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), messageId)
