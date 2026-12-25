@@ -123,6 +123,14 @@ class ChatRepository(
     private val _lastSendError = MutableStateFlow<String?>(null)
     val lastSendError: StateFlow<String?> = _lastSendError.asStateFlow()
 
+    val quotaTracker = FirestoreQuotaTracker(context)
+    val quotaSnapshot: StateFlow<QuotaSnapshot> = quotaTracker.snapshot
+
+    private var lastOnlineWriteAtMs: Long = 0L
+    private var lastOnlineWritten: Boolean? = null
+    private var lastTypingWriteAtMs: Long = 0L
+    private var lastTypingWritten: Boolean = false
+
     fun clearLastSendError() {
         _lastSendError.value = null
     }
@@ -305,6 +313,13 @@ class ChatRepository(
             )
         }
 
+        val q = quotaTracker.snapshot.value
+        items += SyncCheckItem(
+            label = if (q.isWarning) "Firestore Quota WARNING (≥70%)" else "Firestore Quota (Today)",
+            state = if (q.isWarning) SyncCheckState.ERROR else SyncCheckState.OK,
+            detail = q.summaryLine
+        )
+
         return SyncDiagnostics(checkedAt = now, items = items)
     }
 
@@ -312,6 +327,8 @@ class ChatRepository(
     private var eventsListener: ListenerRegistration? = null
     private var partnerListener: ListenerRegistration? = null
     private val inFlightRelayIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val inFlightEventIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val processedEventIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val decryptedPayloadCache = LruCache<String, Pair<Int, MessagePayload>>(250)
 
     fun clearDecryptedMemoryCache() {
@@ -581,19 +598,60 @@ class ChatRepository(
 
     private var typingExpiryJob: kotlinx.coroutines.Job? = null
 
+    /**
+     * Updates online/lastSeen strictly on foreground/background changes and at most once per minute.
+     */
     fun setPresence(online: Boolean, typing: Boolean = false) {
         val uid = _currentUid.value ?: return
         val db = firestore ?: return
         val now = System.currentTimeMillis()
+        val stateChanged = lastOnlineWritten != online
+        val cooledDown = (now - lastOnlineWriteAtMs) >= ONLINE_THROTTLE_MS
+        if (stateChanged || cooledDown) {
+            lastOnlineWritten = online
+            lastOnlineWriteAtMs = now
+            val updates = mapOf(
+                "online" to online,
+                "lastSeen" to now,
+                "typing" to (if (online) typing else false),
+                "typingAt" to (if (online && typing) now else 0L),
+                "updatedAt" to now
+            )
+            scope.launch {
+                runCatching {
+                    db.collection("users").document(uid).set(updates, SetOptions.merge()).await()
+                    quotaTracker.recordWrites(1)
+                }
+            }
+        } else if (typing != lastTypingWritten) {
+            setTyping(typing)
+        }
+    }
+
+    /**
+     * Updates ONLY typing/typingAt fields on users/{uid}, throttled to at most once per 3 seconds.
+     */
+    fun setTyping(typing: Boolean) {
+        val uid = _currentUid.value ?: return
+        val db = firestore ?: return
+        val now = System.currentTimeMillis()
+        if (typing && lastTypingWritten && (now - lastTypingWriteAtMs) < TYPING_THROTTLE_MS) {
+            return
+        }
+        if (!typing && !lastTypingWritten) {
+            return
+        }
+        lastTypingWritten = typing
+        lastTypingWriteAtMs = now
         val updates = mapOf(
-            "online" to online,
             "typing" to typing,
-            "typingAt" to (if (typing) now else 0L),
-            "lastSeen" to now,
-            "updatedAt" to now
+            "typingAt" to (if (typing) now else 0L)
         )
         scope.launch {
-            runCatching { db.collection("users").document(uid).set(updates, SetOptions.merge()).await() }
+            runCatching {
+                db.collection("users").document(uid).set(updates, SetOptions.merge()).await()
+                quotaTracker.recordWrites(1)
+            }
         }
     }
 
@@ -801,7 +859,7 @@ class ChatRepository(
         fanOutSelfSyncEventToOwnWebDevices(myUid, messageId, "DELETE")
     }
 
-    /** Mark incoming delivered messages as SEEN when chat is unlocked and visible. */
+    /** Mark incoming delivered messages as SEEN in ONE batched Firestore write per open. */
     suspend fun markIncomingSeen() {
         val myUid = _currentUid.value ?: return
         val partnerUid = AppConfig.partnerUidFor(myUid) ?: return
@@ -810,18 +868,23 @@ class ChatRepository(
         if (ids.isEmpty()) return
         messageDao.markAllIncomingSeen(myUid)
         val now = System.currentTimeMillis()
-        ids.forEach { messageId ->
+        // Batch all unseen message IDs into a single event document (1 write per open!)
+        ids.chunked(200).forEach { chunk ->
             val eventId = UUID.randomUUID().toString()
             val eventData = mapOf(
                 "id" to eventId,
                 "senderUid" to myUid,
                 "recipientUid" to partnerUid,
-                "messageId" to messageId,
+                "messageId" to chunk.first(),
+                "messageIds" to chunk,
                 "eventType" to "SEEN",
                 "createdAt" to now,
                 "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
             )
-            runCatching { db.collection("events").document(eventId).set(eventData).await() }
+            runCatching {
+                db.collection("events").document(eventId).set(eventData).await()
+                quotaTracker.recordWrites(1)
+            }
         }
     }
 
@@ -904,8 +967,13 @@ class ChatRepository(
         relayListener = db.collection("relay")
             .whereEqualTo("recipientUid", myUid)
             .addSnapshotListener { snap, _ ->
-                snap?.documents?.forEach { doc ->
-                    val data = doc.data ?: return@forEach
+                val added = snap?.documentChanges?.filter {
+                    it.type == com.google.firebase.firestore.DocumentChange.Type.ADDED
+                }.orEmpty()
+                if (added.isNotEmpty()) quotaTracker.recordReads(added.size)
+                added.forEach { change ->
+                    val doc = change.document
+                    val data = doc.data
                     scope.launch { handleIncomingRelayDoc(myUid, doc.id, data) }
                 }
             }
@@ -913,8 +981,13 @@ class ChatRepository(
         eventsListener = db.collection("events")
             .whereEqualTo("recipientUid", myUid)
             .addSnapshotListener { snap, _ ->
-                snap?.documents?.forEach { doc ->
-                    val data = doc.data ?: return@forEach
+                val added = snap?.documentChanges?.filter {
+                    it.type == com.google.firebase.firestore.DocumentChange.Type.ADDED
+                }.orEmpty()
+                if (added.isNotEmpty()) quotaTracker.recordReads(added.size)
+                added.forEach { change ->
+                    val doc = change.document
+                    val data = doc.data
                     scope.launch { handleIncomingEventDoc(doc.id, data) }
                 }
             }
@@ -950,16 +1023,19 @@ class ChatRepository(
         _isOnline.value = true
 
         val partnerSnap = runCatching {
-            db.collection("users").document(partnerUid).get().await()
+            db.collection("users").document(partnerUid).get().await().also {
+                quotaTracker.recordReads(1)
+            }
         }.onFailure { err ->
             Log.w(TAG, "Failed to fetch partner doc: ${err.message}")
         }.getOrNull()
 
-        val partnerPubKey = _partnerPresence.value.publicKeyBase64
+        // Always prefer fresh partner publicKey from Firestore so key rotation/reinstall never breaks sends
+        val partnerPubKey = partnerSnap?.getString("publicKey")?.takeIf { it.isNotBlank() }?.also {
+            prefs.edit().putString(KEY_PARTNER_PUBKEY, it).apply()
+        }
+            ?: _partnerPresence.value.publicKeyBase64
             ?: prefs.getString(KEY_PARTNER_PUBKEY, null)
-            ?: partnerSnap?.getString("publicKey")?.takeIf { it.isNotBlank() }?.also {
-                prefs.edit().putString(KEY_PARTNER_PUBKEY, it).apply()
-            }
 
         // Only require Firebase ID token upfront when uploading media to Supabase Storage.
         var idToken: String? = null
@@ -1021,6 +1097,7 @@ class ChatRepository(
                     "expiresAt" to entity.expiresAt
                 )
                 db.collection("relay").document(entity.id).set(relayDoc).await()
+                quotaTracker.recordWrites(1)
             }
             if (androidSend.isSuccess) {
                 anySaved = true
@@ -1041,8 +1118,8 @@ class ChatRepository(
             val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
             if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
-            devId to pub
-        }?.take(2).orEmpty()
+            Triple(devId, pub, updatedAt)
+        }?.sortedByDescending { it.third }?.take(2)?.map { it.first to it.second }.orEmpty()
 
         if (targets.isNotEmpty()) {
             targets.forEach { (devId, pubKey) ->
@@ -1067,6 +1144,7 @@ class ChatRepository(
                         "expiresAt" to entity.expiresAt
                     )
                     db.collection("relay").document("${entity.id}_w_$devId").set(webRelayDoc).await()
+                    quotaTracker.recordWrites(1)
                 }
                 if (webSend.isSuccess) {
                     anySaved = true
@@ -1128,8 +1206,8 @@ class ChatRepository(
                 val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
                 if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
-                devId to pub
-            }?.take(2).orEmpty()
+                Triple(devId, pub, updatedAt)
+            }?.sortedByDescending { it.third }?.take(2)?.map { it.first to it.second }.orEmpty()
 
             ownTargets.forEach { (devId, pubKey) ->
                 runCatching {
@@ -1154,6 +1232,7 @@ class ChatRepository(
                         "expiresAt" to entity.expiresAt
                     )
                     db.collection("relay").document("${entity.id}_self_w_$devId").set(selfRelayDoc).await()
+                    quotaTracker.recordWrites(1)
                 }
             }
         }
@@ -1245,7 +1324,10 @@ class ChatRepository(
             messageDao.insertIgnore(entity)
 
             // Acknowledge receipt and delete temporary relay document from Firestore.
-            runCatching { db.collection("relay").document(docId).delete().await() }
+            runCatching {
+                db.collection("relay").document(docId).delete().await()
+                quotaTracker.recordDeletes(1)
+            }
 
             if (!isSelfSync) {
                 val eventId = UUID.randomUUID().toString()
@@ -1262,6 +1344,7 @@ class ChatRepository(
                             "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
                         )
                     ).await()
+                    quotaTracker.recordWrites(1)
                 }
 
                 // Always show contentless "New message" notification, even while chat screen is open.
@@ -1279,26 +1362,45 @@ class ChatRepository(
         val myUid = _currentUid.value ?: return
         // Leave Web-targeted self-sync events for our browsers to apply and delete.
         if (data["targetPlatform"] as? String == "web") return
+        if (processedEventIds.contains(eventId) || !inFlightEventIds.add(eventId)) return
 
-        val messageId = data["messageId"] as? String ?: return
-        val eventType = data["eventType"] as? String ?: return
-        val isSelfSyncEvent = data["isSelfSync"] as? Boolean == true
+        try {
+            val eventType = data["eventType"] as? String ?: return
+            val isSelfSyncEvent = data["isSelfSync"] as? Boolean == true
+            val batchedIds = (data["messageIds"] as? List<*>)
+                ?.mapNotNull { it as? String }
+                ?.filter { it.isNotBlank() }
+                .orEmpty()
+            val singleId = (data["messageId"] as? String)?.takeIf { it.isNotBlank() }
+            val targetIds = if (batchedIds.isNotEmpty()) batchedIds else listOfNotNull(singleId)
+            if (targetIds.isEmpty()) return
 
-        when (eventType) {
-            "DELIVERED" -> messageDao.markDeliveredIfNotSeenOrDeleted(messageId)
-            "SEEN" -> messageDao.updateStatusIfNotDeleted(messageId, MessageStatus.SEEN.name)
-            "DELETE" -> {
-                val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), messageId)
-                messageDao.markDeleted(messageId, empty)
-                mediaStore.deleteEncryptedMedia(messageId)
+            targetIds.forEach { messageId ->
+                when (eventType) {
+                    "DELIVERED" -> messageDao.markDeliveredIfNotSeenOrDeleted(messageId)
+                    "SEEN" -> messageDao.updateStatusIfNotDeleted(messageId, MessageStatus.SEEN.name)
+                    "DELETE" -> {
+                        val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), messageId)
+                        messageDao.markDeleted(messageId, empty)
+                        mediaStore.deleteEncryptedMedia(messageId)
+                    }
+                }
             }
-        }
 
-        if (!isSelfSyncEvent && eventType in listOf("DELIVERED", "SEEN", "DELETE")) {
-            fanOutSelfSyncEventToOwnWebDevices(myUid, messageId, eventType)
-        }
+            if (!isSelfSyncEvent && eventType in listOf("DELIVERED", "SEEN", "DELETE")) {
+                targetIds.forEach { messageId ->
+                    fanOutSelfSyncEventToOwnWebDevices(myUid, messageId, eventType)
+                }
+            }
 
-        runCatching { db.collection("events").document(eventId).delete().await() }
+            processedEventIds.add(eventId)
+            runCatching {
+                db.collection("events").document(eventId).delete().await()
+                quotaTracker.recordDeletes(1)
+            }
+        } finally {
+            inFlightEventIds.remove(eventId)
+        }
     }
 
     private suspend fun fanOutSelfSyncEventToOwnWebDevices(
@@ -1318,12 +1420,12 @@ class ChatRepository(
                 val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
                 if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
-                devId
-            }.take(2)
+                devId to updatedAt
+            }.sortedByDescending { it.second }.take(2).map { it.first }
 
             ownWebIds.forEach { devId ->
                 runCatching {
-                    val selfEventId = "${messageId}_${eventType}_self_w_$devId"
+                    val selfEventId = UUID.randomUUID().toString()
                     db.collection("events").document(selfEventId).set(
                         mapOf(
                             "id" to selfEventId,
@@ -1357,5 +1459,7 @@ class ChatRepository(
         private const val KEY_PARTNER_PUBKEY = "partner_pubkey_b64"
         private const val KEY_MY_NAME = "my_display_name"
         private const val KEY_MY_PHOTO = "my_photo_b64"
+        private const val TYPING_THROTTLE_MS = 3_000L
+        private const val ONLINE_THROTTLE_MS = 60_000L
     }
 }

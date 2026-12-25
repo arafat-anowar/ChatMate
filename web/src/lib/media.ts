@@ -44,6 +44,9 @@ function fileToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+export const MAX_IMAGE_TARGET_BYTES = 1_048_576; // ~1 MB budget
+export const MAX_VOICE_DURATION_SEC = 300; // 5-minute cap
+
 export async function prepareImageFile(file: File): Promise<PreparedWebMedia> {
   if (file.size > appConfig.maxMediaBytes * 2) {
     throw new Error('Image is too large (max 25 MB after compression).');
@@ -59,23 +62,45 @@ export async function prepareImageFile(file: File): Promise<PreparedWebMedia> {
 
     const maxDim = 1600;
     const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
-    const w = Math.max(1, Math.round(img.naturalWidth * scale));
-    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    let w = Math.max(1, Math.round(img.naturalWidth * scale));
+    let h = Math.max(1, Math.round(img.naturalHeight * scale));
 
-    const canvas = document.createElement('canvas');
+    let canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext('2d');
+    let ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas unavailable.');
     ctx.drawImage(img, 0, 0, w, h);
 
-    const compressedBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Image compression failed.'))),
-        'image/jpeg',
-        0.82
-      );
-    });
+    // Iteratively compress quality + dimensions toward ~1 MB budget
+    let quality = 0.82;
+    let compressedBlob: Blob;
+    while (true) {
+      compressedBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Image compression failed.'))),
+          'image/jpeg',
+          quality
+        );
+      });
+      if (compressedBlob.size <= MAX_IMAGE_TARGET_BYTES || (quality <= 0.42 && Math.max(w, h) <= 960)) {
+        break;
+      }
+      if (quality > 0.42) {
+        quality = Math.max(0.42, Number((quality - 0.1).toFixed(2)));
+      } else {
+        w = Math.max(320, Math.round(w * 0.8));
+        h = Math.max(320, Math.round(h * 0.8));
+        const nextCanvas = document.createElement('canvas');
+        nextCanvas.width = w;
+        nextCanvas.height = h;
+        const nextCtx = nextCanvas.getContext('2d');
+        if (!nextCtx) break;
+        nextCtx.drawImage(canvas, 0, 0, w, h);
+        canvas = nextCanvas;
+        ctx = nextCtx;
+      }
+    }
     if (compressedBlob.size > appConfig.maxMediaBytes) {
       throw new Error('Compressed image exceeds the 25 MB limit.');
     }
@@ -196,7 +221,7 @@ export async function prepareVoiceBlob(blob: Blob, durationMs: number): Promise<
     fileName: `voice_${Date.now()}.${ext}`,
     mimeType,
     sizeBytes: bytes.length,
-    durationMs: Math.max(400, durationMs),
+    durationMs: Math.min(MAX_VOICE_DURATION_SEC * 1000, Math.max(400, durationMs)),
   };
 }
 

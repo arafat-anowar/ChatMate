@@ -10,9 +10,11 @@ import android.os.Environment
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import com.veylco.chatmate.BuildConfig
+import com.veylco.chatmate.config.AppConfig
 import com.veylco.chatmate.service.NotificationHelper
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.auth
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.firestore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +55,8 @@ class AppUpdateManager(private val context: Context) {
         stopListening()
         val hasFirebase = runCatching { FirebaseApp.getApps(appContext).isNotEmpty() }.getOrDefault(false)
         if (!hasFirebase) return
+        val uid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
+        if (uid.isNullOrBlank() || !AppConfig.isAllowedUser(uid)) return
 
         listener = Firebase.firestore
             .collection("appConfig")

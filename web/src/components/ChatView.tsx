@@ -29,6 +29,7 @@ import {
 import { MyProfile, PartnerPresence, ReplyReference, StoredMessage } from '../types';
 import { appConfig } from '../config';
 import {
+  MAX_VOICE_DURATION_SEC,
   PreparedWebMedia,
   formatDuration,
   formatFileSize,
@@ -56,6 +57,7 @@ interface ChatViewProps {
   onDeleteMessage: (id: string) => Promise<void>;
   onRetryMessage?: (id: string) => Promise<void>;
   sendError?: { text: string; id: number } | null;
+  quotaWarning?: string | null;
 }
 
 const QUICK_EMOJIS = [
@@ -200,6 +202,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onDeleteMessage,
   onRetryMessage,
   sendError,
+  quotaWarning,
 }) => {
   const [draft, setDraft] = useState('');
   const [visibleCount, setVisibleCount] = useState(appConfig.pageSize);
@@ -376,7 +379,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setRecSeconds(0);
       setIsRecording(true);
       recTimerRef.current = window.setInterval(() => {
-        setRecSeconds((s) => s + 1);
+        setRecSeconds((s) => {
+          const next = s + 1;
+          if (next >= MAX_VOICE_DURATION_SEC) {
+            stopAndSendVoiceRecording();
+          }
+          return next;
+        });
       }, 1000);
     } catch {
       showToast('Microphone permission denied.', true);
@@ -777,6 +786,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
             >
               <X size={15} />
             </button>
+          </div>
+        )}
+
+        {quotaWarning && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '6px',
+              padding: '6px 12px',
+              background: 'rgba(255, 92, 92, 0.14)',
+              borderBottom: '1px solid rgba(255, 92, 92, 0.35)',
+              color: '#ff8a8a',
+              fontSize: '12px',
+            }}
+          >
+            ⚠️ {quotaWarning}
           </div>
         )}
 

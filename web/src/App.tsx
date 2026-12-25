@@ -27,6 +27,7 @@ import {
   WebSecuritySettings,
 } from './lib/security';
 import { BackupMetadata, MyProfile, PartnerPresence, ReplyReference, StoredMessage, SyncCheckItem, SyncDiagnostics } from './types';
+import { getQuotaSnapshot, recordFirestoreDeletes, recordFirestoreReads, recordFirestoreWrites } from './lib/quota';
 import { LoginScreen } from './components/LoginScreen';
 import { LockScreen } from './components/LockScreen';
 import { ChatView } from './components/ChatView';
@@ -64,10 +65,15 @@ export const App: React.FC = () => {
 
   const typingActiveRef = useRef(false);
   const lastTypingSentRef = useRef(0);
+  const lastOnlineSentRef = useRef(0);
+  const lastOnlineValRef = useRef<boolean | null>(null);
   const typingIdleTimerRef = useRef<number | null>(null);
   const partnerTypingClearTimerRef = useRef<number | null>(null);
   const inFlightPendingIdsRef = useRef<Set<string>>(new Set());
   const inFlightRelayIdsRef = useRef<Set<string>>(new Set());
+  const inFlightEventIdsRef = useRef<Set<string>>(new Set());
+  const processedEventIdsRef = useRef<Set<string>>(new Set());
+  const sentSeenIdsRef = useRef<Set<string>>(new Set());
   const myDeviceKeysRef = useRef<{
     ecdhPublicKey?: string;
     webDevices?: Record<string, { pubKey?: string; updatedAt?: number }>;
@@ -96,23 +102,53 @@ export const App: React.FC = () => {
     myDeviceKeysRef.current = {};
     inFlightPendingIdsRef.current.clear();
     inFlightRelayIdsRef.current.clear();
+    inFlightEventIdsRef.current.clear();
+    processedEventIdsRef.current.clear();
+    sentSeenIdsRef.current.clear();
   }, []);
 
+  // Online/lastSeen: update strictly on foreground/background changes and at most once per minute
   const setPresence = useCallback(async (currentUid: string, online: boolean, typing: boolean) => {
     if (!db) return;
     const now = Date.now();
+    const stateChanged = lastOnlineValRef.current !== online;
+    const cooledDown = now - lastOnlineSentRef.current >= 60_000;
+    if (!stateChanged && !cooledDown) return;
+    lastOnlineValRef.current = online;
+    lastOnlineSentRef.current = now;
     try {
       await setDoc(
         doc(db, 'users', currentUid),
         {
           online,
-          typing,
-          typingAt: typing ? now : 0,
+          typing: online ? typing : false,
+          typingAt: online && typing ? now : 0,
           lastSeen: now,
           updatedAt: now,
         },
         { merge: true }
       );
+      recordFirestoreWrites(1);
+    } catch {
+      // Ignore transient offline errors
+    }
+  }, []);
+
+  // Typing indicator: field-only update on users/{uid}, throttled to at most once per 3 seconds
+  const setTypingOnly = useCallback(async (currentUid: string, typing: boolean) => {
+    if (!db) return;
+    const now = Date.now();
+    if (typing && typingActiveRef.current && now - lastTypingSentRef.current < 3_000) return;
+    if (!typing && !typingActiveRef.current) return;
+    typingActiveRef.current = typing;
+    lastTypingSentRef.current = now;
+    try {
+      await setDoc(
+        doc(db, 'users', currentUid),
+        { typing, typingAt: typing ? now : 0 },
+        { merge: true }
+      );
+      recordFirestoreWrites(1);
     } catch {
       // Ignore transient offline errors
     }
@@ -326,7 +362,7 @@ export const App: React.FC = () => {
       const writes: Promise<unknown>[] = [];
 
       if (myDeviceKeysRef.current.ecdhPublicKey) {
-        const eid = `${messageId}_${eventType}_self_a`;
+        const eid = crypto.randomUUID();
         writes.push(
           setDoc(doc(firestoreDb, 'events', eid), {
             id: eid,
@@ -353,7 +389,7 @@ export const App: React.FC = () => {
         .slice(0, 2);
 
       for (const [devId] of ownWebDevices) {
-        const eid = `${messageId}_${eventType}_self_w_${devId}`;
+        const eid = crypto.randomUUID();
         writes.push(
           setDoc(doc(firestoreDb, 'events', eid), {
             id: eid,
@@ -407,10 +443,13 @@ export const App: React.FC = () => {
         })
       : () => undefined;
 
-    // Subscribe to incoming encrypted relay messages addressed to this user / browser
+    // Subscribe ONLY to newly added encrypted relay messages addressed to this user / browser
     const relayQuery = query(collection(firestoreDb, 'relay'), where('recipientUid', '==', uid));
     const unsubRelay = onSnapshot(relayQuery, (snap) => {
-      snap.docs.forEach(async (docSnap) => {
+      const added = snap.docChanges().filter((c) => c.type === 'added');
+      if (added.length > 0) recordFirestoreReads(added.length);
+      added.forEach(async (change) => {
+        const docSnap = change.doc;
         const data = docSnap.data();
         if (data.encVersion !== 'ecdh-v1') return;
         // Skip docs explicitly targeted at Android so Android still receives & deletes its own copy
@@ -525,48 +564,62 @@ export const App: React.FC = () => {
       });
     });
 
-    // Subscribe to delivery/seen/delete events
+    // Subscribe ONLY to newly added delivery/seen/delete events (deduplicated + batched support)
     const eventsQuery = query(collection(firestoreDb, 'events'), where('recipientUid', '==', uid));
     const unsubEvents = onSnapshot(eventsQuery, (snap) => {
-      snap.docs.forEach(async (docSnap) => {
+      const added = snap.docChanges().filter((c) => c.type === 'added');
+      if (added.length > 0) recordFirestoreReads(added.length);
+      added.forEach(async (change) => {
+        const docSnap = change.doc;
+        const eventId = docSnap.id;
+        if (processedEventIdsRef.current.has(eventId) || inFlightEventIdsRef.current.has(eventId)) return;
         const data = docSnap.data();
         if (data.targetPlatform === 'android') return;
         if (data.targetDeviceId && data.targetDeviceId !== myDeviceId) return;
 
-        const messageId = String(data.messageId || '');
         const eventType = String(data.eventType || '') as 'DELIVERED' | 'SEEN' | 'DELETE';
         const isSelfSyncEvent = Boolean(data.isSelfSync);
-        if (!messageId || !eventType) return;
+        const batchedIds = Array.isArray(data.messageIds)
+          ? (data.messageIds as unknown[]).map((x) => String(x || '')).filter(Boolean)
+          : [];
+        const singleId = String(data.messageId || '');
+        const targetIds = batchedIds.length > 0 ? batchedIds : singleId ? [singleId] : [];
+        if (targetIds.length === 0 || !eventType) return;
 
-        if (eventType === 'DELIVERED' || eventType === 'SEEN') {
-          setMessages((prev) =>
-            prev.map((m) => {
-              if (m.id !== messageId || m.status === 'DELETED') return m;
-              // Never downgrade an already SEEN message back to DELIVERED
-              if (eventType === 'DELIVERED' && m.status === 'SEEN') return m;
-              return { ...m, status: eventType as StoredMessage['status'] };
-            })
-          );
-          const all = await getAllMessages();
-          const found = all.find((m) => m.id === messageId);
-          if (found && !found.isDeleted && !(eventType === 'DELIVERED' && found.status === 'SEEN')) {
-            await putMessage({ ...found, status: eventType as StoredMessage['status'] });
+        inFlightEventIdsRef.current.add(eventId);
+        try {
+          const idSet = new Set(targetIds);
+          if (eventType === 'DELIVERED' || eventType === 'SEEN') {
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (!idSet.has(m.id) || m.status === 'DELETED') return m;
+                if (eventType === 'DELIVERED' && m.status === 'SEEN') return m;
+                return { ...m, status: eventType as StoredMessage['status'] };
+              })
+            );
+            const all = await getAllMessages();
+            const toUpdate = all
+              .filter((m) => idSet.has(m.id) && !m.isDeleted && !(eventType === 'DELIVERED' && m.status === 'SEEN'))
+              .map((m) => ({ ...m, status: eventType as StoredMessage['status'] }));
+            if (toUpdate.length > 0) await putMessages(toUpdate);
+          } else if (eventType === 'DELETE') {
+            for (const mid of targetIds) await markMessageDeleted(mid);
+            setMessages((prev) =>
+              prev.map((m) =>
+                idSet.has(m.id) ? { ...m, isDeleted: true, status: 'DELETED', text: '' } : m
+              )
+            );
           }
-        } else if (eventType === 'DELETE') {
-          await markMessageDeleted(messageId);
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === messageId ? { ...m, isDeleted: true, status: 'DELETED', text: '' } : m
-            )
-          );
-        }
 
-        // Fan out partner events to our other active devices (skip self-sync copies to prevent loops)
-        if (!isSelfSyncEvent && (eventType === 'DELIVERED' || eventType === 'SEEN' || eventType === 'DELETE')) {
-          void fanOutSelfSyncEvent(messageId, eventType);
-        }
+          if (!isSelfSyncEvent && (eventType === 'DELIVERED' || eventType === 'SEEN' || eventType === 'DELETE')) {
+            for (const mid of targetIds) void fanOutSelfSyncEvent(mid, eventType);
+          }
 
-        await deleteDoc(doc(firestoreDb, 'events', docSnap.id)).catch(() => undefined);
+          processedEventIdsRef.current.add(eventId);
+          await deleteDoc(doc(firestoreDb, 'events', eventId)).then(() => recordFirestoreDeletes(1)).catch(() => undefined);
+        } finally {
+          inFlightEventIdsRef.current.delete(eventId);
+        }
       });
     });
 
@@ -612,19 +665,12 @@ export const App: React.FC = () => {
     if (!uid) return;
     if (typingIdleTimerRef.current) window.clearTimeout(typingIdleTimerRef.current);
     if (text.trim()) {
-      const now = Date.now();
-      if (!typingActiveRef.current || now - lastTypingSentRef.current > 2200) {
-        typingActiveRef.current = true;
-        lastTypingSentRef.current = now;
-        setPresence(uid, true, true);
-      }
+      void setTypingOnly(uid, true);
       typingIdleTimerRef.current = window.setTimeout(() => {
-        typingActiveRef.current = false;
-        setPresence(uid, true, false);
+        void setTypingOnly(uid, false);
       }, 3500);
     } else if (typingActiveRef.current) {
-      typingActiveRef.current = false;
-      setPresence(uid, true, false);
+      void setTypingOnly(uid, false);
     }
   };
 
@@ -756,7 +802,10 @@ export const App: React.FC = () => {
     if (failed.length > 0) {
       console.error('[ChatMate] Relay write error(s):', failed.map((f) => f.reason));
     }
-    if (succeeded) {
+      // Record relay write count for daily quota tracker
+      const sentCount = results.filter((r) => r.status === 'fulfilled').length;
+      if (sentCount > 0) recordFirestoreWrites(sentCount);
+      if (succeeded) {
       // Best-effort E2EE self-sync to our own other active devices (never blocks partner delivery)
       const myDeviceId = getWebDeviceId();
       const selfWrites: Promise<unknown>[] = [];
@@ -940,7 +989,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    setPresence(uid, true, false);
+    setTypingOnly(uid, false);
     const msg: StoredMessage = {
       id: logicalId,
       senderUid: uid,
@@ -1023,11 +1072,16 @@ export const App: React.FC = () => {
     const pUid = partnerUidFor(uid);
     if (!pUid) return;
     const unseen = messagesRef.current.filter(
-      (m) => m.senderUid !== uid && !m.isDeleted && m.status === 'DELIVERED'
+      (m) =>
+        m.senderUid !== uid &&
+        !m.isDeleted &&
+        m.status === 'DELIVERED' &&
+        !sentSeenIdsRef.current.has(m.id)
     );
     if (unseen.length === 0) return;
 
     const unseenIds = new Set(unseen.map((m) => m.id));
+    unseen.forEach((m) => sentSeenIdsRef.current.add(m.id));
     setMessages((prev) =>
       prev.map((m) => (unseenIds.has(m.id) ? { ...m, status: 'SEEN' } : m))
     );
@@ -1035,20 +1089,19 @@ export const App: React.FC = () => {
     const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
     const updatedList = unseen.map((m) => ({ ...m, status: 'SEEN' as const }));
     await putMessages(updatedList).catch(() => undefined);
-    await Promise.allSettled(
-      unseen.map((m) => {
-        const eid = `${m.id}_SEEN_${getWebDeviceId()}`;
-        return setDoc(doc(db!, 'events', eid), {
-          id: eid,
-          senderUid: uid,
-          recipientUid: pUid,
-          messageId: m.id,
-          eventType: 'SEEN',
-          createdAt: now,
-          expiresAt,
-        });
-      })
-    );
+    // Batch all unseen message IDs into ONE single event write per open
+    const eid = crypto.randomUUID();
+    const ids = unseen.map((m) => m.id);
+    await setDoc(doc(db, 'events', eid), {
+      id: eid,
+      senderUid: uid,
+      recipientUid: pUid,
+      messageId: ids[0],
+      messageIds: ids,
+      eventType: 'SEEN',
+      createdAt: now,
+      expiresAt,
+    }).then(() => recordFirestoreWrites(1)).catch(() => undefined);
   }, [uid, isDemoMode, isLocked, settingsOpen]);
 
   useEffect(() => {
@@ -1117,7 +1170,7 @@ export const App: React.FC = () => {
       }),
     ];
     if (myDeviceKeysRef.current.ecdhPublicKey) {
-      const selfA = `${id}_DELETE_self_a`;
+      const selfA = crypto.randomUUID();
       deleteWrites.push(
         setDoc(doc(db, 'events', selfA), {
           id: selfA,
@@ -1142,7 +1195,7 @@ export const App: React.FC = () => {
       )
       .slice(0, 2);
     for (const [devId] of ownOtherWeb) {
-      const selfW = `${id}_DELETE_self_w_${devId}`;
+      const selfW = crypto.randomUUID();
       deleteWrites.push(
         setDoc(doc(db, 'events', selfW), {
           id: selfW,
@@ -1284,6 +1337,13 @@ export const App: React.FC = () => {
           detail: sendError.text,
         });
       }
+
+      const q = getQuotaSnapshot();
+      items.push({
+        label: q.isWarning ? 'Firestore Quota WARNING (≥70%)' : 'Firestore Quota (Today)',
+        state: q.isWarning ? 'error' : 'ok',
+        detail: q.summaryLine,
+      });
 
       setSyncDiagnostics({ checkedAt: now, items });
     } finally {
@@ -1643,6 +1703,10 @@ export const App: React.FC = () => {
       onDeleteMessage={handleDeleteMessage}
       onRetryMessage={(id) => retryPendingMessage(id, true)}
       sendError={sendError}
+      quotaWarning={(() => {
+        const q = getQuotaSnapshot();
+        return q.isWarning ? `Firestore free quota ≥70%: ${q.summaryLine}` : null;
+      })()}
     />
   );
 };

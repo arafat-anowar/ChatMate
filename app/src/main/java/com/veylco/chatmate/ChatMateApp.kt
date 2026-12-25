@@ -58,7 +58,6 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         NotificationHelper.ensureChannel(this)
         PendingMessageWorker.schedule(this)
         updateManager = AppUpdateManager(this)
-        updateManager.startListening()
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
     }
 

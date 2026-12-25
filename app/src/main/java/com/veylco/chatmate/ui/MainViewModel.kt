@@ -170,6 +170,15 @@ class MainViewModel(
             }
         }
         viewModelScope.launch {
+            repository.quotaSnapshot.collect { q ->
+                if (q.isWarning) {
+                    _chatState.value = _chatState.value.copy(
+                        bannerError = "Firestore free quota ≥70%: ${q.summaryLine}"
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
             isLocked.collect { locked ->
                 if (locked) {
                     repository.clearDecryptedMemoryCache()
@@ -454,19 +463,19 @@ class MainViewModel(
         typingStopJob?.cancel()
         if (text.isNotBlank()) {
             val now = System.currentTimeMillis()
-            if (!isTypingActive || (now - lastTypingSentAtMs) > 2200L) {
+            if (!isTypingActive || (now - lastTypingSentAtMs) > 3_000L) {
                 isTypingActive = true
                 lastTypingSentAtMs = now
-                repository.setPresence(online = true, typing = true)
+                repository.setTyping(true)
             }
             typingStopJob = viewModelScope.launch {
-                delay(3500)
+                delay(3_500L)
                 isTypingActive = false
-                repository.setPresence(online = true, typing = false)
+                repository.setTyping(false)
             }
         } else if (isTypingActive) {
             isTypingActive = false
-            repository.setPresence(online = true, typing = false)
+            repository.setTyping(false)
         }
     }
 
@@ -506,8 +515,8 @@ class MainViewModel(
         typingStopJob?.cancel()
         isTypingActive = false
         _chatState.value = _chatState.value.copy(draft = "", replyingTo = null)
-        repository.setPresence(online = true, typing = false)
-        viewModelScope.launch {
+        repository.setTyping(false)
+        viewModelScope.launch(Dispatchers.IO) {
             repository.sendTextMessage(text, replyRef)
         }
     }
@@ -571,6 +580,10 @@ class MainViewModel(
                 delay(1000)
                 sec++
                 _chatState.value = _chatState.value.copy(recordingSeconds = sec)
+                if (sec >= com.veylco.chatmate.media.VoiceRecorder.MAX_VOICE_DURATION_SEC) {
+                    stopAndSendVoiceRecording()
+                    break
+                }
             }
         }
     }

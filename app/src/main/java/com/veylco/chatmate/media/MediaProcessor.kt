@@ -28,7 +28,9 @@ data class PreparedMedia(
 object MediaProcessor {
 
     private const val MAX_IMAGE_DIMENSION = 1600
+    private const val TARGET_IMAGE_BYTES = 1_048_576 // ~1 MB budget
     private const val IMAGE_JPEG_QUALITY = 80
+    private const val MIN_IMAGE_QUALITY = 42
     private const val THUMB_SIZE = 120
 
     fun prepareImage(context: Context, uri: Uri): Result<PreparedMedia> = runCatching {
@@ -79,14 +81,30 @@ object MediaProcessor {
             bitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
         }
 
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, IMAGE_JPEG_QUALITY, out)
-        val compressed = out.toByteArray()
+        // Iteratively compress (quality + scale) toward ~1 MB budget to preserve free storage & egress.
+        var workingBitmap = bitmap
+        var quality = IMAGE_JPEG_QUALITY
+        var compressed: ByteArray
+        while (true) {
+            val out = ByteArrayOutputStream()
+            workingBitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            compressed = out.toByteArray()
+            if (compressed.size <= TARGET_IMAGE_BYTES || (quality <= MIN_IMAGE_QUALITY && maxOf(workingBitmap.width, workingBitmap.height) <= 960)) {
+                break
+            }
+            if (quality > MIN_IMAGE_QUALITY) {
+                quality = (quality - 10).coerceAtLeast(MIN_IMAGE_QUALITY)
+            } else {
+                val nextW = (workingBitmap.width * 0.8f).toInt().coerceAtLeast(320)
+                val nextH = (workingBitmap.height * 0.8f).toInt().coerceAtLeast(320)
+                workingBitmap = Bitmap.createScaledBitmap(workingBitmap, nextW, nextH, true)
+            }
+        }
         require(compressed.size <= AppConfig.MAX_MEDIA_BYTES) {
             "Image exceeds the 25 MB limit."
         }
 
-        val thumbBase64 = createThumbnailBase64(bitmap)
+        val thumbBase64 = createThumbnailBase64(workingBitmap)
         val fileName = queryFileName(context, uri) ?: "photo_${System.currentTimeMillis()}.jpg"
         PreparedMedia(
             bytes = compressed,

@@ -30,8 +30,9 @@ class VoiceRecorder(private val context: Context) {
             setAudioSource(MediaRecorder.AudioSource.MIC)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioEncodingBitRate(64_000)
+            setAudioEncodingBitRate(48_000)
             setAudioSamplingRate(44_100)
+            setMaxDuration(MAX_VOICE_DURATION_MS)
             setOutputFile(file.absolutePath)
             prepare()
             start()
@@ -41,7 +42,8 @@ class VoiceRecorder(private val context: Context) {
     }
 
     fun stop(): Result<PreparedMedia> = runCatching {
-        val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(300L)
+        val durationMs = (System.currentTimeMillis() - startedAtMs)
+            .coerceIn(300L, MAX_VOICE_DURATION_MS.toLong())
         val r = recorder ?: error("Not recording.")
         val file = outputFile ?: error("Missing recording file.")
         recorder = null
@@ -70,5 +72,10 @@ class VoiceRecorder(private val context: Context) {
         recorder = null
         outputFile?.let { runCatching { it.delete() } }
         outputFile = null
+    }
+
+    companion object {
+        const val MAX_VOICE_DURATION_MS = 5 * 60 * 1000 // 5-minute cap
+        const val MAX_VOICE_DURATION_SEC = 300
     }
 }
