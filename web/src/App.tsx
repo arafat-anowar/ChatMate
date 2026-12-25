@@ -57,11 +57,23 @@ export const App: React.FC = () => {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [backupMeta, setBackupMeta] = useState<BackupMetadata | null>(() => loadBackupMeta());
+  const [sendError, setSendError] = useState<{ text: string; id: number } | null>(null);
 
   const typingActiveRef = useRef(false);
   const lastTypingSentRef = useRef(0);
   const typingIdleTimerRef = useRef<number | null>(null);
   const partnerTypingClearTimerRef = useRef<number | null>(null);
+  const inFlightPendingIdsRef = useRef<Set<string>>(new Set());
+  const messagesRef = useRef<StoredMessage[]>([]);
+  const [messagesLoaded, setMessagesLoaded] = useState(false);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  const reportSendError = useCallback((text: string) => {
+    setSendError({ text, id: Date.now() });
+  }, []);
 
   const setPresence = useCallback(async (currentUid: string, online: boolean, typing: boolean) => {
     if (!db) return;
@@ -145,6 +157,7 @@ export const App: React.FC = () => {
       setAuthReady(true);
       const saved = await getAllMessages();
       setMessages(saved);
+      setMessagesLoaded(true);
     });
   }, []);
 
@@ -408,29 +421,56 @@ export const App: React.FC = () => {
     }
   };
 
-  const dispatchRelayPayload = async (
+  const dispatchRelayPayload = useCallback(async (
     logicalId: string,
     msgType: StoredMessage['type'],
     payloadJson: string,
     now: number,
     expiresAt: number,
     mediaObjectPath = ''
-  ): Promise<boolean> => {
+  ): Promise<{ ok: boolean; reason?: string }> => {
     const pUid = uid ? partnerUidFor(uid) : null;
-    if (!uid || !db || !pUid) return false;
+    if (!uid || !db || !pUid) {
+      return { ok: false, reason: 'Firebase or partner account is not configured.' };
+    }
+    if (!navigator.onLine) {
+      return { ok: false, reason: 'You are offline. Message will retry when connected.' };
+    }
+
+    const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+    const pickActiveDevices = (
+      raw: Record<string, { pubKey?: string; updatedAt?: number }>
+    ) =>
+      Object.entries(raw)
+        .filter(([, info]) => Boolean(info?.pubKey) && (!info?.updatedAt || Number(info.updatedAt) >= cutoff))
+        .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+        .slice(0, 5);
 
     let androidKey = partnerPresence.ecdhPublicKey || '';
     let webKey = partnerPresence.webEcdhPublicKey || '';
     let webDevicesMap: Record<string, { pubKey?: string; updatedAt?: number }> =
       partnerPresence.webDevices || {};
+    let activeEntries = pickActiveDevices(webDevicesMap);
 
-    if (!androidKey && !webKey && Object.keys(webDevicesMap).length === 0) {
-      const partnerSnap = await getDoc(doc(db, 'users', pUid));
-      const partnerData = partnerSnap.exists() ? partnerSnap.data() : {};
-      androidKey = (partnerData.ecdhPublicKey as string) || '';
-      webKey = (partnerData.webEcdhPublicKey as string) || '';
-      webDevicesMap =
-        (partnerData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || {};
+    // Refresh partner doc from Firestore if either Android or Web key is missing/expired
+    if (!androidKey || (!webKey && activeEntries.length === 0)) {
+      try {
+        const partnerSnap = await getDoc(doc(db, 'users', pUid));
+        if (partnerSnap.exists()) {
+          const partnerData = partnerSnap.data();
+          if (!androidKey) androidKey = (partnerData.ecdhPublicKey as string) || '';
+          if (!webKey) webKey = (partnerData.webEcdhPublicKey as string) || '';
+          if (activeEntries.length === 0) {
+            webDevicesMap =
+              (partnerData.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || {};
+            activeEntries = pickActiveDevices(webDevicesMap);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to load partner key.';
+        console.error('[ChatMate] Failed to fetch partner doc:', err);
+        return { ok: false, reason: `Send failed: ${msg}` };
+      }
     }
 
     const writePromises: Promise<unknown>[] = [];
@@ -454,11 +494,6 @@ export const App: React.FC = () => {
         )
       );
     }
-
-    const activeEntries = Object.entries(webDevicesMap)
-      .filter(([, info]) => Boolean(info?.pubKey) && (!info?.updatedAt || now - Number(info.updatedAt) < 30 * 24 * 60 * 60 * 1000))
-      .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
-      .slice(0, 5);
 
     if (activeEntries.length > 0) {
       for (const [devId, info] of activeEntries) {
@@ -501,12 +536,26 @@ export const App: React.FC = () => {
       );
     }
 
-    if (writePromises.length > 0) {
-      await Promise.all(writePromises);
-      return true;
+    if (writePromises.length === 0) {
+      return {
+        ok: false,
+        reason: 'Partner encryption key not found. Ask partner to open ChatMate once.',
+      };
     }
-    return false;
-  };
+
+    const results = await Promise.allSettled(writePromises);
+    const succeeded = results.some((r) => r.status === 'fulfilled');
+    const failed = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed.length > 0) {
+      console.error('[ChatMate] Relay write error(s):', failed.map((f) => f.reason));
+    }
+    if (succeeded) {
+      return { ok: true };
+    }
+    const firstErr = failed[0]?.reason;
+    const errText = firstErr instanceof Error ? firstErr.message : String(firstErr || 'Unknown error');
+    return { ok: false, reason: `Send failed: ${errText}` };
+  }, [uid, partnerPresence]);
 
   const handleSendMedia = async (media: PreparedWebMedia, replyTo?: ReplyReference) => {
     if (!uid) return;
@@ -581,14 +630,15 @@ export const App: React.FC = () => {
         ...(replyTo ? { rt: replyTo } : {}),
       });
 
-      const ok = await dispatchRelayPayload(logicalId, media.type, payloadJson, now, expiresAt, objectPath);
+      const result = await dispatchRelayPayload(logicalId, media.type, payloadJson, now, expiresAt, objectPath);
       const finalMsg: StoredMessage = {
         ...localMsg,
-        status: ok ? 'SENT' : 'PENDING',
+        status: result.ok ? 'SENT' : 'PENDING',
         uploadProgress: 1,
       };
+      if (!result.ok && result.reason) reportSendError(result.reason);
       await putMessage(finalMsg);
-      setMessages((prev) => prev.map((m) => (m.id === logicalId ? finalMsg : m)));
+      setMessages((prev) => prev.map((m) => (m.id === logicalId && m.status !== 'DELIVERED' && m.status !== 'SEEN' && m.status !== 'DELETED' ? finalMsg : m)));
     } catch {
       const failedMsg: StoredMessage = { ...localMsg, status: 'FAILED', uploadProgress: 0 };
       await putMessage(failedMsg);
@@ -640,16 +690,84 @@ export const App: React.FC = () => {
         body: text,
         ...(replyTo ? { rt: replyTo } : {}),
       });
-      const sent = await dispatchRelayPayload(logicalId, 'TEXT', payloadJson, now, expiresAt);
-      if (sent) {
+      const result = await dispatchRelayPayload(logicalId, 'TEXT', payloadJson, now, expiresAt);
+      if (result.ok) {
         const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
         await putMessage(sentMsg);
-        setMessages((prev) => prev.map((m) => (m.id === logicalId ? sentMsg : m)));
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === logicalId && m.status === 'PENDING' ? sentMsg : m
+          )
+        );
+      } else if (result.reason) {
+        reportSendError(result.reason);
       }
-    } catch {
-      // Keep PENDING locally if offline or partner has not yet published a key
+    } catch (err) {
+      console.error('[ChatMate] Send text failed:', err);
+      reportSendError(err instanceof Error ? `Send failed: ${err.message}` : 'Send failed.');
     }
   };
+
+  const retryPendingMessage = useCallback(async (messageId: string, showFeedback = false) => {
+    if (!uid || isDemoMode || inFlightPendingIdsRef.current.has(messageId)) return;
+    const msg = messagesRef.current.find((m) => m.id === messageId);
+    if (!msg || msg.senderUid !== uid || msg.isDeleted || msg.status !== 'PENDING' || msg.type !== 'TEXT') return;
+    if (msg.expiresAt && Date.now() > msg.expiresAt) return;
+
+    inFlightPendingIdsRef.current.add(messageId);
+    try {
+      const payloadJson = JSON.stringify({
+        t: 'TEXT',
+        body: msg.text,
+        ...(msg.replyTo ? { rt: msg.replyTo } : {}),
+      });
+      const result = await dispatchRelayPayload(msg.id, 'TEXT', payloadJson, msg.timestamp, msg.expiresAt);
+      if (result.ok) {
+        const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
+        await putMessage(sentMsg);
+        setMessages((prev) =>
+          prev.map((m) => (m.id === msg.id && m.status === 'PENDING' ? sentMsg : m))
+        );
+      } else if (showFeedback && result.reason) {
+        reportSendError(result.reason);
+      }
+    } catch (err) {
+      if (showFeedback) {
+        reportSendError(err instanceof Error ? `Retry failed: ${err.message}` : 'Retry failed.');
+      }
+    } finally {
+      inFlightPendingIdsRef.current.delete(messageId);
+    }
+  }, [uid, isDemoMode, dispatchRelayPayload, reportSendError]);
+
+  const retryPendingRef = useRef(retryPendingMessage);
+  useEffect(() => {
+    retryPendingRef.current = retryPendingMessage;
+  }, [retryPendingMessage]);
+
+  const hasPartnerKey = Boolean(
+    partnerPresence.ecdhPublicKey ||
+      partnerPresence.webEcdhPublicKey ||
+      (partnerPresence.webDevices && Object.keys(partnerPresence.webDevices).length > 0)
+  );
+
+  // Auto-retry any outgoing PENDING text messages once loaded, when reconnecting, or when partner key arrives
+  useEffect(() => {
+    if (!uid || isDemoMode || !isOnline || !db || !messagesLoaded) return;
+    const pending = messagesRef.current.filter(
+      (m) =>
+        m.senderUid === uid &&
+        !m.isDeleted &&
+        m.type === 'TEXT' &&
+        m.status === 'PENDING' &&
+        (!m.expiresAt || Date.now() <= m.expiresAt) &&
+        !inFlightPendingIdsRef.current.has(m.id)
+    );
+    if (pending.length === 0) return;
+    pending.forEach((m) => {
+      void retryPendingRef.current(m.id, false);
+    });
+  }, [uid, isDemoMode, isOnline, hasPartnerKey, messagesLoaded]);
 
   const handleDeleteMessage = async (id: string) => {
     await markMessageDeleted(id);
@@ -967,6 +1085,8 @@ export const App: React.FC = () => {
       onSendText={handleSendText}
       onSendMedia={handleSendMedia}
       onDeleteMessage={handleDeleteMessage}
+      onRetryMessage={(id) => retryPendingMessage(id, true)}
+      sendError={sendError}
     />
   );
 };

@@ -53,6 +53,8 @@ interface ChatViewProps {
   onSendText: (text: string, replyTo?: ReplyReference) => Promise<void>;
   onSendMedia: (media: PreparedWebMedia, replyTo?: ReplyReference) => Promise<void>;
   onDeleteMessage: (id: string) => Promise<void>;
+  onRetryMessage?: (id: string) => Promise<void>;
+  sendError?: { text: string; id: number } | null;
 }
 
 const QUICK_EMOJIS = [
@@ -194,6 +196,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onSendText,
   onSendMedia,
   onDeleteMessage,
+  onRetryMessage,
+  sendError,
 }) => {
   const [draft, setDraft] = useState('');
   const [visibleCount, setVisibleCount] = useState(appConfig.pageSize);
@@ -228,8 +232,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setToast({ text, isError });
     window.setTimeout(() => {
       setToast((curr) => (curr?.text === text ? null : curr));
-    }, 2400);
+    }, 3200);
   };
+
+  useEffect(() => {
+    if (sendError?.text) {
+      showToast(sendError.text, true);
+    }
+  }, [sendError?.id]);
 
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1168,7 +1178,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         <span>{formatTime(msg.timestamp)}</span>
                         {isMine && !msg.isDeleted && (
                           <>
-                            {msg.status === 'PENDING' || msg.status === 'UPLOADING' ? (
+                            {msg.status === 'PENDING' ? (
+                              <button
+                                type="button"
+                                onClick={() => onRetryMessage?.(msg.id)}
+                                title="Pending — tap to retry"
+                                aria-label="Retry sending message"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  color: 'var(--hint)',
+                                  cursor: onRetryMessage ? 'pointer' : 'default',
+                                  padding: 0,
+                                }}
+                              >
+                                <Clock size={12} />
+                              </button>
+                            ) : msg.status === 'UPLOADING' ? (
                               <Clock size={12} />
                             ) : msg.status === 'SENT' ? (
                               <Check size={12} />
