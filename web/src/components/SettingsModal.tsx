@@ -122,6 +122,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     border: '1px solid var(--border-subtle)',
     borderRadius: '18px',
     overflow: 'hidden',
+    flexShrink: 0,
   };
 
   const divider = (
@@ -136,6 +137,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         letterSpacing: '0.06em',
         color: 'var(--hint)',
         paddingLeft: '8px',
+        flexShrink: 0,
       }}
     >
       {text}
@@ -171,6 +173,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             background: 'var(--surface-glass)',
             backdropFilter: 'blur(18px)',
             borderBottom: '1px solid var(--border-subtle)',
+            flexShrink: 0,
           }}
         >
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Back">
@@ -201,8 +204,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           style={{
             display: 'flex',
             gap: '6px',
-            padding: '12px 16px 4px',
+            padding: '12px 16px 8px',
             overflowX: 'auto',
+            flexShrink: 0,
           }}
         >
           {tabs.map((t) => {
@@ -217,6 +221,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   borderRadius: '999px',
                   fontSize: '13px',
                   fontWeight: active ? 600 : 500,
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
                   background: active ? 'var(--accent)' : 'var(--surface)',
                   border: `1px solid ${active ? 'var(--accent-bright)' : 'var(--border-subtle)'}`,
                   color: active ? '#FFFFFF' : 'var(--text-secondary)',
@@ -235,6 +241,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               padding: '10px 14px',
               borderRadius: '12px',
               fontSize: '13px',
+              flexShrink: 0,
               background: statusError ? 'var(--danger-bg)' : 'rgba(82,79,226,0.2)',
               border: `1px solid ${statusError ? 'rgba(255,92,92,0.3)' : 'rgba(112,107,245,0.35)'}`,
               color: statusError ? 'var(--danger)' : 'var(--text)',
@@ -247,16 +254,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div
           style={{
             flex: 1,
+            minHeight: 0,
             overflowY: 'auto',
-            padding: '16px 16px 36px',
+            padding: '16px 16px 48px',
             display: 'flex',
             flexDirection: 'column',
-            gap: '16px',
+            gap: '14px',
           }}
         >
           {showStatusSection && (
             <>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: '4px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: '4px', flexShrink: 0 }}>
                 {sectionLabel('CONNECTION & SYNC STATUS')}
                 <button
                   type="button"
