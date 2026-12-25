@@ -36,6 +36,7 @@ export const App: React.FC = () => {
   const [uid, setUid] = useState<string | null>(null);
   const [isDemoMode, setIsDemoMode] = useState(false);
   const [authReady, setAuthReady] = useState(!auth);
+  const [authSlow, setAuthSlow] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
 
@@ -131,41 +132,70 @@ export const App: React.FC = () => {
     return () => document.removeEventListener('visibilitychange', onVis);
   }, [uid, security.pinEnabled, setPresence]);
 
-  // Firebase Auth listener
+  // Firebase Auth listener (with error handler & timeout so Loading screen never hangs)
   useEffect(() => {
     const firebaseAuth = auth;
     if (!firebaseAuth) {
       setAuthReady(true);
       return;
     }
-    return onAuthStateChanged(firebaseAuth, async (user) => {
-      if (!user) {
-        setUid(null);
-        setAuthReady(true);
-        return;
-      }
-      if (!isAllowedUser(user.uid)) {
-        await firebaseSignOut(firebaseAuth);
-        setLoginError(
-          isUidAllowlistConfigured()
-            ? 'This account is not authorized for ChatMate.'
-            : 'Configure VITE_ALLOWED_UID_A and VITE_ALLOWED_UID_B in web/.env.local.'
-        );
-        setUid(null);
-        setAuthReady(true);
-        return;
-      }
-      setUid(user.uid);
-      setMyProfile({
-        uid: user.uid,
-        email: user.email || '',
-        displayName: myFallbackNameFor(user.uid),
-      });
+
+    const slowTimer = window.setTimeout(() => setAuthSlow(true), 2000);
+    const fallbackTimer = window.setTimeout(() => {
       setAuthReady(true);
-      const saved = await getAllMessages();
-      setMessages(saved);
-      setMessagesLoaded(true);
-    });
+    }, 5000);
+
+    const unsubscribe = onAuthStateChanged(
+      firebaseAuth,
+      async (user) => {
+        window.clearTimeout(slowTimer);
+        window.clearTimeout(fallbackTimer);
+        try {
+          if (!user) {
+            setUid(null);
+            return;
+          }
+          if (!isAllowedUser(user.uid)) {
+            await firebaseSignOut(firebaseAuth).catch(() => undefined);
+            setLoginError(
+              isUidAllowlistConfigured()
+                ? 'This account is not authorized for ChatMate.'
+                : 'Configure VITE_ALLOWED_UID_A and VITE_ALLOWED_UID_B in web/.env.local.'
+            );
+            setUid(null);
+            return;
+          }
+          setUid(user.uid);
+          setMyProfile({
+            uid: user.uid,
+            email: user.email || '',
+            displayName: myFallbackNameFor(user.uid),
+          });
+          setAuthReady(true);
+          const saved = await getAllMessages().catch(() => []);
+          setMessages(saved);
+          setMessagesLoaded(true);
+        } catch (err) {
+          console.error('[ChatMate] Auth init error:', err);
+          setLoginError(err instanceof Error ? err.message : 'Failed to initialize session.');
+        } finally {
+          setAuthReady(true);
+        }
+      },
+      (err) => {
+        window.clearTimeout(slowTimer);
+        window.clearTimeout(fallbackTimer);
+        console.error('[ChatMate] onAuthStateChanged error:', err);
+        setLoginError(err.message || 'Authentication service failed to load.');
+        setAuthReady(true);
+      }
+    );
+
+    return () => {
+      window.clearTimeout(slowTimer);
+      window.clearTimeout(fallbackTimer);
+      unsubscribe();
+    };
   }, []);
 
   // Load own profile, publish Web ECDH public key & subscribe to partner presence/relay/events
@@ -1180,13 +1210,42 @@ export const App: React.FC = () => {
         style={{
           height: '100dvh',
           display: 'flex',
+          flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
+          gap: '14px',
           background: 'var(--bg)',
           color: 'var(--hint)',
         }}
       >
-        Loading ChatMate…
+        <div
+          className="spin"
+          style={{
+            width: '26px',
+            height: '26px',
+            borderRadius: '50%',
+            border: '2.5px solid rgba(255,255,255,0.12)',
+            borderTopColor: '#706bf5',
+          }}
+        />
+        <div style={{ fontSize: '14px' }}>Loading ChatMate…</div>
+        {authSlow && (
+          <button
+            type="button"
+            onClick={() => setAuthReady(true)}
+            style={{
+              marginTop: '6px',
+              padding: '7px 14px',
+              borderRadius: '999px',
+              background: 'var(--surface)',
+              border: '1px solid var(--border-subtle)',
+              color: 'var(--text)',
+              fontSize: '12.5px',
+            }}
+          >
+            Continue to login
+          </button>
+        )}
       </div>
     );
   }
