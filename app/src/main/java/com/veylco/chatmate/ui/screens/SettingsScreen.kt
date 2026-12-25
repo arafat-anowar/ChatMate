@@ -118,6 +118,8 @@ fun SettingsScreen(
     onOpenSafetyCode: () -> Unit,
     onRequestBackup: (passphrase: String, includeMedia: Boolean) -> Unit,
     onRequestRestore: (passphrase: String) -> Unit,
+    onEnableAutoBackup: (passphrase: String) -> Unit,
+    onDisableAutoBackup: () -> Unit,
     hasPendingImport: Boolean,
     onImportInstagram: () -> Unit,
     onDismissStatus: () -> Unit,
@@ -129,6 +131,7 @@ fun SettingsScreen(
     var showPinDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
+    var showAutoBackupDialog by remember { mutableStateOf(false) }
     var showSyncPassDialog by remember { mutableStateOf(false) }
     var activeTab by remember { mutableStateOf("All") }
 
@@ -694,6 +697,23 @@ fun SettingsScreen(
                 }
                 CardDivider()
                 SettingsRow(
+                    icon = Icons.Filled.CloudUpload,
+                    title = "Auto daily backup",
+                    subtitle = if (securitySettings.autoBackupEnabled) {
+                        "ON · Daily E2EE .cmbak saved to your selected folder (tap to disable)"
+                    } else {
+                        "OFF · Pick a Google Drive / synced folder once for daily backups"
+                    },
+                    onClick = {
+                        if (securitySettings.autoBackupEnabled) {
+                            onDisableAutoBackup()
+                        } else {
+                            showAutoBackupDialog = true
+                        }
+                    }
+                )
+                CardDivider()
+                SettingsRow(
                     icon = Icons.Filled.Download,
                     title = "Import Instagram chat",
                     subtitle = if (hasPendingImport) {
@@ -953,6 +973,61 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showPinDialog = false }) {
+                    Text("Cancel", color = ChatMateColors.TextHint)
+                }
+            }
+        )
+    }
+
+    if (showAutoBackupDialog) {
+        var pass by remember { mutableStateOf("") }
+        var confirm by remember { mutableStateOf("") }
+        var localError by remember { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { showAutoBackupDialog = false },
+            containerColor = ChatMateColors.Surface,
+            title = { Text("Enable Auto Daily Backup", color = ChatMateColors.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Set a password (min 6 chars), then pick a folder (e.g. a Google Drive / synced folder). ChatMate saves a rolling encrypted chatmate-auto-backup.cmbak every 24h.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ChatMateColors.TextSecondary
+                    )
+                    DarkTextField(
+                        value = pass,
+                        onValueChange = { pass = it; localError = null },
+                        label = "Backup password (min 6 chars)",
+                        isPassword = true
+                    )
+                    DarkTextField(
+                        value = confirm,
+                        onValueChange = { confirm = it; localError = null },
+                        label = "Confirm password",
+                        isPassword = true
+                    )
+                    if (localError != null) {
+                        Text(localError!!, color = Color(0xFFFF6B7A), style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        when {
+                            pass.length < 6 -> localError = "Use at least 6 characters."
+                            pass != confirm -> localError = "Passwords do not match."
+                            else -> {
+                                showAutoBackupDialog = false
+                                onEnableAutoBackup(pass)
+                            }
+                        }
+                    }
+                ) { Text("Pick Folder", color = ChatMateColors.Accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAutoBackupDialog = false }) {
                     Text("Cancel", color = ChatMateColors.TextHint)
                 }
             }

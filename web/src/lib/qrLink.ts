@@ -38,6 +38,9 @@ export interface QrLinkApprovedResult {
   uid: string;
   customToken: string;
   historyKeyBase64: string | null;
+  sessionId: string;
+  androidEcdhPubKey: string;
+  privateKey: CryptoKey;
 }
 
 export type QrLinkPollResult =
@@ -138,6 +141,36 @@ async function decryptHistoryKeyFromPhone(
   return keyB64.length > 20 ? keyB64 : null;
 }
 
+export async function fetchAndDecryptQrHistorySnapshot(
+  sessionId: string,
+  privateKey: CryptoKey,
+  androidEcdhPubKeyB64: string,
+  idToken: string
+): Promise<Array<Record<string, unknown>>> {
+  if (!androidEcdhPubKeyB64 || !isQrLinkConfigured()) return [];
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const resp = await fetch(`${appConfig.r2WorkerUrl}/link/sync/${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (resp.status === 404) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (!resp.ok) return [];
+      const encCt = (await resp.text()).trim();
+      const plain = await decryptHistoryKeyFromPhone(privateKey, androidEcdhPubKeyB64, encCt, sessionId);
+      if (!plain) return [];
+      const parsed = JSON.parse(plain);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  }
+  return [];
+}
+
 export async function pollQrLinkSession(session: QrLinkSession): Promise<QrLinkPollResult> {
   if (Date.now() > session.expiresAt) return { status: 'expired' };
   const resp = await fetch(`${appConfig.r2WorkerUrl}/link/poll`, {
@@ -174,5 +207,8 @@ export async function pollQrLinkSession(session: QrLinkSession): Promise<QrLinkP
     uid: data.uid,
     customToken: data.customToken,
     historyKeyBase64,
+    sessionId: session.sessionId,
+    androidEcdhPubKey: data.androidEcdhPubKey || '',
+    privateKey: session.privateKey,
   };
 }

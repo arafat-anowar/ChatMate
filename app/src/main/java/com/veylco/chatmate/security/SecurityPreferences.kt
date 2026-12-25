@@ -17,7 +17,9 @@ data class SecuritySettings(
     val pinLength: Int = 4,
     val lastBackupAtMillis: Long = 0L,
     val lastBackupSizeBytes: Long = 0L,
-    val lastBackupMessageCount: Int = 0
+    val lastBackupMessageCount: Int = 0,
+    val autoBackupEnabled: Boolean = false,
+    val autoBackupFolderUri: String? = null
 ) {
     val isAnyLockEnabled: Boolean
         get() = fingerprintEnabled || (pinEnabled && hasPinSet)
@@ -51,8 +53,41 @@ class SecurityPreferences(
             pinLength = prefs.getInt(KEY_PIN_LENGTH, 4).let { if (it == 6) 6 else 4 },
             lastBackupAtMillis = prefs.getLong(KEY_LAST_BACKUP_AT, 0L),
             lastBackupSizeBytes = prefs.getLong(KEY_LAST_BACKUP_SIZE, 0L),
-            lastBackupMessageCount = prefs.getInt(KEY_LAST_BACKUP_COUNT, 0)
+            lastBackupMessageCount = prefs.getInt(KEY_LAST_BACKUP_COUNT, 0),
+            autoBackupEnabled = prefs.getBoolean(KEY_AUTO_BACKUP_ENABLED, false) &&
+                !prefs.getString(KEY_AUTO_BACKUP_URI, null).isNullOrBlank() &&
+                !prefs.getString(KEY_AUTO_BACKUP_PASS_SEALED, null).isNullOrBlank(),
+            autoBackupFolderUri = prefs.getString(KEY_AUTO_BACKUP_URI, null)
         )
+    }
+
+    fun saveAutoBackupConfig(folderUri: String, password: String) {
+        require(password.length >= 6) { "Backup password must be at least 6 characters." }
+        val sealed = cryptoManager.encryptLocal(password, AUTO_BACKUP_AAD)
+        prefs.edit()
+            .putString(KEY_AUTO_BACKUP_URI, folderUri)
+            .putString(KEY_AUTO_BACKUP_PASS_SEALED, Base64.encodeToString(sealed, Base64.NO_WRAP))
+            .putBoolean(KEY_AUTO_BACKUP_ENABLED, true)
+            .apply()
+        _settings.value = loadSettings()
+    }
+
+    fun disableAutoBackup() {
+        prefs.edit()
+            .putBoolean(KEY_AUTO_BACKUP_ENABLED, false)
+            .remove(KEY_AUTO_BACKUP_PASS_SEALED)
+            .apply()
+        _settings.value = loadSettings()
+    }
+
+    fun getAutoBackupCredentials(): Pair<String, String>? {
+        if (!prefs.getBoolean(KEY_AUTO_BACKUP_ENABLED, false)) return null
+        val uri = prefs.getString(KEY_AUTO_BACKUP_URI, null)?.takeIf { it.isNotBlank() } ?: return null
+        val sealedB64 = prefs.getString(KEY_AUTO_BACKUP_PASS_SEALED, null)?.takeIf { it.isNotBlank() } ?: return null
+        val pass = runCatching {
+            cryptoManager.decryptLocal(Base64.decode(sealedB64, Base64.NO_WRAP), AUTO_BACKUP_AAD)
+        }.getOrNull()?.takeIf { it.length >= 6 } ?: return null
+        return uri to pass
     }
 
     fun setFingerprintEnabled(enabled: Boolean) {
@@ -161,6 +196,10 @@ class SecurityPreferences(
         private const val KEY_LAST_BACKUP_AT = "last_backup_at"
         private const val KEY_LAST_BACKUP_SIZE = "last_backup_size"
         private const val KEY_LAST_BACKUP_COUNT = "last_backup_count"
+        private const val KEY_AUTO_BACKUP_ENABLED = "auto_backup_enabled"
+        private const val KEY_AUTO_BACKUP_URI = "auto_backup_folder_uri"
+        private const val KEY_AUTO_BACKUP_PASS_SEALED = "auto_backup_pass_sealed"
+        private const val AUTO_BACKUP_AAD = "chatmate-auto-backup-v1"
         private const val PIN_AAD = "chatmate-app-pin-v1"
         private const val PIN_ITERATIONS = 100_000
     }

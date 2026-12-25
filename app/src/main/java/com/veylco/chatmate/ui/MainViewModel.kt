@@ -107,7 +107,12 @@ class MainViewModel(
         if (repository.historySyncEnabled.value || restorePromptDismissedSession) return
         if (_restorePromptState.value.visible) return
         viewModelScope.launch(Dispatchers.IO) {
-            if (repository.hasCloudHistoryCanary() && !repository.historySyncEnabled.value && !restorePromptDismissedSession) {
+            if (repository.isRelayModeActive() || repository.isCloudflareD1Ready()) {
+                // WhatsApp relay mode needs NO passphrase popup to send/receive!
+                return@launch
+            }
+            val shouldPrompt = repository.hasCloudHistoryCanary()
+            if (shouldPrompt && !repository.historySyncEnabled.value && !restorePromptDismissedSession) {
                 _restorePromptState.value = RestorePromptUiState(visible = true)
             }
         }
@@ -575,6 +580,23 @@ class MainViewModel(
                 )
             }
         }
+    }
+
+    fun enableAutoBackup(folderUri: String, passphrase: String) {
+        runCatching {
+            securityPreferences.saveAutoBackupConfig(folderUri, passphrase)
+            com.veylco.chatmate.service.AutoBackupWorker.schedule(appContext)
+        }.onSuccess {
+            _settingsState.value = SettingsUiState(statusMessage = "Auto daily backup enabled!")
+        }.onFailure { err ->
+            _settingsState.value = SettingsUiState(statusMessage = err.message ?: "Failed to enable auto backup.", isError = true)
+        }
+    }
+
+    fun disableAutoBackup() {
+        securityPreferences.disableAutoBackup()
+        com.veylco.chatmate.service.AutoBackupWorker.cancel(appContext)
+        _settingsState.value = SettingsUiState(statusMessage = "Auto daily backup turned off.")
     }
 
     fun restoreBackupFromUri(sourceUri: Uri, passphrase: String) {

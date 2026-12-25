@@ -66,6 +66,7 @@ class MainActivity : FragmentActivity() {
     private var pendingBackupPassphrase: String? = null
     private var pendingBackupIncludeMedia: Boolean = true
     private var pendingRestorePassphrase: String? = null
+    private var pendingAutoBackupPassphrase: String? = null
     private var pendingQrLinkPayload by mutableStateOf<String?>(null)
 
     private val notificationPermissionLauncher =
@@ -163,6 +164,21 @@ class MainActivity : FragmentActivity() {
             pendingRestorePassphrase = null
             if (uri != null && !pass.isNullOrBlank()) {
                 viewModel.restoreBackupFromUri(uri, pass)
+            }
+        }
+
+    private val pickAutoBackupFolderLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            app.lockManager.clearExternalFlowFlag()
+            val pass = pendingAutoBackupPassphrase
+            pendingAutoBackupPassphrase = null
+            if (uri != null && !pass.isNullOrBlank()) {
+                runCatching {
+                    val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    contentResolver.takePersistableUriPermission(uri, flags)
+                }
+                viewModel.enableAutoBackup(uri.toString(), pass)
             }
         }
 
@@ -279,6 +295,12 @@ class MainActivity : FragmentActivity() {
                             },
                             onRequestBackup = ::onBackupRequested,
                             onRequestRestore = ::onRestoreRequested,
+                            onEnableAutoBackup = { pass ->
+                                pendingAutoBackupPassphrase = pass
+                                app.lockManager.markLaunchingExternalFlow()
+                                pickAutoBackupFolderLauncher.launch(null)
+                            },
+                            onDisableAutoBackup = viewModel::disableAutoBackup,
                             hasPendingImport = chatState.hasPendingImport,
                             onImportInstagram = {
                                 viewModel.closeSettings()
@@ -364,12 +386,12 @@ class MainActivity : FragmentActivity() {
                         },
                         containerColor = ChatMateColors.Surface,
                         title = {
-                            Text("Restore your chats", color = ChatMateColors.TextPrimary)
+                            Text("Enable Cloud Sync", color = ChatMateColors.TextPrimary)
                         },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
-                                    "Enter your Sync Passphrase to automatically restore your encrypted chats (R2 archive + recent cloud history) and keep future messages synced.",
+                                    "Enter your shared Sync Passphrase (min 6 chars) to encrypt, send, receive, and restore all messages via Cloudflare D1.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = ChatMateColors.TextSecondary
                                 )
@@ -404,7 +426,7 @@ class MainActivity : FragmentActivity() {
                                 onClick = { viewModel.confirmAutoRestorePrompt(passInput) }
                             ) {
                                 Text(
-                                    if (restorePrompt.isBusy) "Restoring…" else "Restore",
+                                    if (restorePrompt.isBusy) "Unlocking…" else "Unlock",
                                     color = ChatMateColors.Accent
                                 )
                             }

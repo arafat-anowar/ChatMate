@@ -12,6 +12,7 @@ import com.veylco.chatmate.security.CryptoManager
 import com.veylco.chatmate.security.EncryptedBackupManager
 import com.veylco.chatmate.security.EncryptedMediaStore
 import com.veylco.chatmate.security.SecurityPreferences
+import com.veylco.chatmate.service.AutoBackupWorker
 import com.veylco.chatmate.service.NotificationHelper
 import com.veylco.chatmate.service.PendingMessageWorker
 
@@ -57,6 +58,9 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
 
         NotificationHelper.ensureChannel(this)
         PendingMessageWorker.schedule(this)
+        if (securityPreferences.current.autoBackupEnabled) {
+            AutoBackupWorker.schedule(this)
+        }
         updateManager = AppUpdateManager(this)
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
     }

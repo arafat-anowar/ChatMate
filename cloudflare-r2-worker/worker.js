@@ -34,6 +34,41 @@ const linkInitRateMap = new Map();
 async function ensureD1Schema(db) {
   if (d1SchemaReady || !db) return;
   await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS devices (
+      uid TEXT NOT NULL,
+      device_id TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      pub_key TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (uid, device_id)
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS relay (
+      id TEXT PRIMARY KEY,
+      logical_id TEXT NOT NULL,
+      sender_uid TEXT NOT NULL,
+      recipient_uid TEXT NOT NULL,
+      target_device_id TEXT NOT NULL,
+      is_self_sync INTEGER NOT NULL DEFAULT 0,
+      type TEXT NOT NULL DEFAULT 'TEXT',
+      sender_pub_key TEXT NOT NULL,
+      ciphertext TEXT NOT NULL,
+      media_object_path TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    )`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_relay_target ON relay(recipient_uid, target_device_id, created_at)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS events (
+      id TEXT PRIMARY KEY,
+      sender_uid TEXT NOT NULL,
+      recipient_uid TEXT NOT NULL,
+      target_device_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      message_ids TEXT NOT NULL,
+      is_self_sync INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    )`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_events_target ON events(recipient_uid, target_device_id, created_at)`),
     db.prepare(`CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY,
       sender_uid TEXT NOT NULL,
@@ -265,6 +300,7 @@ export default {
           service: 'chatmate-r2',
           qrLinkReady: Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON),
           d1Ready: Boolean(env.CHAT_DB),
+          relayMode: Boolean(env.CHAT_DB),
         },
         200,
         cors
@@ -289,6 +325,228 @@ export default {
       await ensureD1Schema(env.CHAT_DB);
       const db = env.CHAT_DB;
       const now = Date.now();
+
+      // ---- WhatsApp-style Ephemeral E2EE Relay (deleted immediately after ACK — zero cloud history!) ----
+
+      // POST /api/devices/register
+      if (url.pathname === '/api/devices/register' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const deviceId = String(body.deviceId || '').trim().slice(0, 48);
+        const platform = body.platform === 'android' ? 'android' : body.platform === 'web' ? 'web' : '';
+        const pubKey = String(body.pubKey || '').trim();
+        if (!/^[A-Za-z0-9:_-]{3,48}$/.test(deviceId) || !platform || pubKey.length < 40 || pubKey.length > 512) {
+          return jsonResp({ error: 'Invalid device payload' }, 400, cors);
+        }
+        const staleCutoff = now - 30 * 24 * 60 * 60 * 1000;
+        await db.batch([
+          db.prepare('DELETE FROM devices WHERE uid = ? AND platform = ? AND updated_at < ?').bind(callerUid, 'web', staleCutoff),
+          db.prepare(
+            `INSERT INTO devices (uid, device_id, platform, pub_key, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(uid, device_id) DO UPDATE SET pub_key = excluded.pub_key, platform = excluded.platform, updated_at = excluded.updated_at`
+          ).bind(callerUid, deviceId, platform, pubKey, now),
+        ]);
+        return jsonResp({ ok: true, updatedAt: now }, 200, cors);
+      }
+
+      // GET /api/devices (public keys only for self + partner)
+      if (url.pathname === '/api/devices' && request.method === 'GET') {
+        const pUid = getPartnerUid(callerUid, env);
+        const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+        const [selfRes, partnerRes] = await Promise.all([
+          db.prepare('SELECT device_id, platform, pub_key, updated_at FROM devices WHERE uid = ? AND updated_at >= ?').bind(callerUid, cutoff).all(),
+          pUid ? db.prepare('SELECT device_id, platform, pub_key, updated_at FROM devices WHERE uid = ? AND updated_at >= ?').bind(pUid, cutoff).all() : Promise.resolve({ results: [] }),
+        ]);
+        const mapRows = (rows) => (rows || []).map((r) => ({
+          deviceId: r.device_id,
+          platform: r.platform,
+          pubKey: r.pub_key,
+          updatedAt: Number(r.updated_at || 0),
+        }));
+        return jsonResp({ ok: true, self: mapRows(selfRes.results), partner: mapRows(partnerRes.results) }, 200, cors);
+      }
+
+      // DELETE /api/devices/<deviceId> (unlink own web device)
+      if (url.pathname.startsWith('/api/devices/') && request.method === 'DELETE') {
+        const deviceId = decodeURIComponent(url.pathname.slice('/api/devices/'.length)).trim();
+        if (!/^[A-Za-z0-9:_-]{3,48}$/.test(deviceId)) {
+          return jsonResp({ error: 'Invalid deviceId' }, 400, cors);
+        }
+        await db.batch([
+          db.prepare('DELETE FROM devices WHERE uid = ? AND device_id = ?').bind(callerUid, deviceId),
+          db.prepare('DELETE FROM relay WHERE recipient_uid = ? AND target_device_id = ?').bind(callerUid, deviceId),
+          db.prepare('DELETE FROM events WHERE recipient_uid = ? AND target_device_id = ?').bind(callerUid, deviceId),
+        ]);
+        return jsonResp({ ok: true }, 200, cors);
+      }
+
+      // POST /api/relay/send (fan-out E2EE envelopes to partner + own linked devices)
+      if (url.pathname === '/api/relay/send' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const items = Array.isArray(body.envelopes) ? body.envelopes : [];
+        if (items.length === 0 || items.length > 16) {
+          return jsonResp({ error: 'envelopes must contain 1..16 items' }, 400, cors);
+        }
+        const stmts = [db.prepare('DELETE FROM relay WHERE expires_at < ?').bind(now)];
+        for (const e of items) {
+          const id = String(e.id || '').trim();
+          const logicalId = String(e.logicalId || '').trim();
+          const recipientUid = String(e.recipientUid || '').trim();
+          const targetDeviceId = String(e.targetDeviceId || '').trim();
+          const type = String(e.type || 'TEXT').trim().slice(0, 16);
+          const senderPubKey = String(e.senderPubKey || '').trim();
+          const ciphertext = String(e.ciphertext || '');
+          const mediaObjectPath = String(e.mediaObjectPath || '').slice(0, 256);
+          const isSelfSync = recipientUid === callerUid || Boolean(e.isSelfSync) ? 1 : 0;
+          const createdAt = Number(e.createdAt || now);
+          const expiresAt = Math.min(Number(e.expiresAt || (now + 7 * 86400_000)), now + 14 * 86400_000);
+          if (
+            !id || id.length > 160 ||
+            !logicalId || logicalId.length > 128 ||
+            !isAllowedUidValue(recipientUid, env) ||
+            !/^[A-Za-z0-9:_-]{3,48}$/.test(targetDeviceId) ||
+            senderPubKey.length < 40 || senderPubKey.length > 512 ||
+            !ciphertext || ciphertext.length > 900000
+          ) {
+            continue;
+          }
+          stmts.push(
+            db.prepare(
+              `INSERT INTO relay (id, logical_id, sender_uid, recipient_uid, target_device_id, is_self_sync, type, sender_pub_key, ciphertext, media_object_path, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO NOTHING`
+            ).bind(id, logicalId, callerUid, recipientUid, targetDeviceId, isSelfSync, type, senderPubKey, ciphertext, mediaObjectPath, createdAt, expiresAt)
+          );
+        }
+        if (stmts.length === 1) {
+          return jsonResp({ error: 'No valid relay envelopes' }, 400, cors);
+        }
+        await db.batch(stmts);
+        return jsonResp({ ok: true, queued: stmts.length - 1 }, 200, cors);
+      }
+
+      // GET /api/relay/pull?deviceId=<id>
+      if (url.pathname === '/api/relay/pull' && request.method === 'GET') {
+        const deviceId = String(url.searchParams.get('deviceId') || '').trim();
+        if (!/^[A-Za-z0-9:_-]{3,48}$/.test(deviceId)) {
+          return jsonResp({ error: 'Invalid deviceId' }, 400, cors);
+        }
+        const res = await db.prepare(
+          `SELECT id, logical_id, sender_uid, recipient_uid, target_device_id, is_self_sync, type, sender_pub_key, ciphertext, media_object_path, created_at, expires_at
+           FROM relay
+           WHERE recipient_uid = ? AND target_device_id = ? AND expires_at >= ?
+           ORDER BY created_at ASC
+           LIMIT 200`
+        ).bind(callerUid, deviceId, now).all();
+        const rows = (res.results || []).map((r) => ({
+          id: r.id,
+          logicalId: r.logical_id,
+          senderUid: r.sender_uid,
+          recipientUid: r.recipient_uid,
+          targetDeviceId: r.target_device_id,
+          isSelfSync: Boolean(r.is_self_sync),
+          type: r.type,
+          senderPubKey: r.sender_pub_key,
+          ciphertext: r.ciphertext,
+          mediaObjectPath: r.media_object_path || '',
+          createdAt: Number(r.created_at || 0),
+          expiresAt: Number(r.expires_at || 0),
+        }));
+        return jsonResp({ ok: true, envelopes: rows, serverTime: now }, 200, cors);
+      }
+
+      // POST /api/relay/ack (DELETE delivered envelopes immediately — zero cloud history!)
+      if (url.pathname === '/api/relay/ack' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const ids = Array.isArray(body.ids) ? body.ids.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 160).slice(0, 200) : [];
+        if (ids.length > 0) {
+          const stmts = ids.map((id) =>
+            db.prepare('DELETE FROM relay WHERE id = ? AND recipient_uid = ?').bind(id, callerUid)
+          );
+          await db.batch(stmts);
+        }
+        return jsonResp({ ok: true, deleted: ids.length }, 200, cors);
+      }
+
+      // POST /api/events/send (ephemeral DELIVERED / SEEN / DELETE receipts)
+      if (url.pathname === '/api/events/send' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const items = Array.isArray(body.events) ? body.events : [];
+        if (items.length === 0 || items.length > 16) {
+          return jsonResp({ error: 'events must contain 1..16 items' }, 400, cors);
+        }
+        const stmts = [db.prepare('DELETE FROM events WHERE expires_at < ?').bind(now)];
+        for (const ev of items) {
+          const id = String(ev.id || '').trim();
+          const recipientUid = String(ev.recipientUid || '').trim();
+          const targetDeviceId = String(ev.targetDeviceId || '').trim();
+          const eventType = ['DELIVERED', 'SEEN', 'DELETE'].includes(ev.eventType) ? ev.eventType : '';
+          const msgIds = Array.isArray(ev.messageIds)
+            ? ev.messageIds.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 128).slice(0, 200)
+            : [];
+          const isSelfSync = recipientUid === callerUid || Boolean(ev.isSelfSync) ? 1 : 0;
+          if (!id || id.length > 160 || !isAllowedUidValue(recipientUid, env) || !/^[A-Za-z0-9:_-]{3,48}$/.test(targetDeviceId) || !eventType || msgIds.length === 0) {
+            continue;
+          }
+          stmts.push(
+            db.prepare(
+              `INSERT INTO events (id, sender_uid, recipient_uid, target_device_id, event_type, message_ids, is_self_sync, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO NOTHING`
+            ).bind(id, callerUid, recipientUid, targetDeviceId, eventType, JSON.stringify(msgIds), isSelfSync, now, now + 7 * 86400_000)
+          );
+        }
+        if (stmts.length > 1) await db.batch(stmts);
+        return jsonResp({ ok: true, queued: stmts.length - 1 }, 200, cors);
+      }
+
+      // GET /api/events/pull?deviceId=<id>
+      if (url.pathname === '/api/events/pull' && request.method === 'GET') {
+        const deviceId = String(url.searchParams.get('deviceId') || '').trim();
+        if (!/^[A-Za-z0-9:_-]{3,48}$/.test(deviceId)) {
+          return jsonResp({ error: 'Invalid deviceId' }, 400, cors);
+        }
+        const res = await db.prepare(
+          `SELECT id, sender_uid, recipient_uid, target_device_id, event_type, message_ids, is_self_sync, created_at
+           FROM events
+           WHERE recipient_uid = ? AND target_device_id = ? AND expires_at >= ?
+           ORDER BY created_at ASC
+           LIMIT 200`
+        ).bind(callerUid, deviceId, now).all();
+        const rows = (res.results || []).map((r) => {
+          let messageIds = [];
+          try { messageIds = JSON.parse(r.message_ids || '[]'); } catch { messageIds = []; }
+          return {
+            id: r.id,
+            senderUid: r.sender_uid,
+            recipientUid: r.recipient_uid,
+            targetDeviceId: r.target_device_id,
+            eventType: r.event_type,
+            messageIds,
+            isSelfSync: Boolean(r.is_self_sync),
+            createdAt: Number(r.created_at || 0),
+          };
+        });
+        return jsonResp({ ok: true, events: rows, serverTime: now }, 200, cors);
+      }
+
+      // POST /api/events/ack (DELETE processed events immediately)
+      if (url.pathname === '/api/events/ack' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const ids = Array.isArray(body.ids) ? body.ids.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 160).slice(0, 200) : [];
+        if (ids.length > 0) {
+          const stmts = ids.map((id) =>
+            db.prepare('DELETE FROM events WHERE id = ? AND recipient_uid = ?').bind(id, callerUid)
+          );
+          await db.batch(stmts);
+        }
+        return jsonResp({ ok: true, deleted: ids.length }, 200, cors);
+      }
 
       // GET /api/messages/meta?key=_meta|_archive
       if (url.pathname === '/api/messages/meta' && request.method === 'GET') {
@@ -641,6 +899,46 @@ export default {
         200,
         cors
       );
+    }
+
+    // One-time WhatsApp-style initial chat push from Phone -> newly QR-linked PC (auto-deleted after GET!)
+    if (url.pathname.startsWith('/link/sync/')) {
+      const authHeader = request.headers.get('Authorization') || '';
+      if (!authHeader.startsWith('Bearer ')) {
+        return jsonResp({ error: 'Missing Authorization Bearer token' }, 401, cors);
+      }
+      try {
+        await verifyFirebaseToken(authHeader.slice('Bearer '.length).trim(), env);
+      } catch (err) {
+        return jsonResp({ error: err instanceof Error ? err.message : 'Unauthorized' }, 403, cors);
+      }
+      const deviceId = url.pathname.slice('/link/sync/'.length).trim();
+      if (!/^[A-Za-z0-9:_-]{3,48}$/.test(deviceId)) {
+        return jsonResp({ error: 'Invalid deviceId' }, 400, cors);
+      }
+      const syncKey = `_sync/${deviceId}.enc`;
+      if (request.method === 'PUT' || request.method === 'POST') {
+        const bytes = await request.arrayBuffer();
+        if (bytes.byteLength === 0 || bytes.byteLength > MAX_OBJECT_BYTES) {
+          return jsonResp({ error: 'Invalid sync blob size' }, 400, cors);
+        }
+        await env.MEDIA_BUCKET.put(syncKey, bytes, { httpMetadata: { contentType: 'application/octet-stream' } });
+        return jsonResp({ ok: true, size: bytes.byteLength }, 200, cors);
+      }
+      if (request.method === 'GET') {
+        const obj = await env.MEDIA_BUCKET.get(syncKey);
+        if (!obj) {
+          return jsonResp({ error: 'No pending sync snapshot' }, 404, cors);
+        }
+        const data = await obj.arrayBuffer();
+        // Immediately delete temporary handoff blob so zero chat history stays in the cloud!
+        await env.MEDIA_BUCKET.delete(syncKey);
+        return new Response(data, {
+          status: 200,
+          headers: { ...cors, 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' },
+        });
+      }
+      return jsonResp({ error: 'Method not allowed' }, 405, cors);
     }
 
     if (!url.pathname.startsWith('/object/')) {

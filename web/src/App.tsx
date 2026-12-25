@@ -46,19 +46,30 @@ import {
 } from './lib/historyCrypto';
 import { convertInstagramBundleToMessages, parseInstagramExportFiles } from './lib/instagramImport';
 import {
+  CfDeviceInfo,
+  cfAckRelayEnvelopes,
+  cfAckRelayEvents,
   cfDeleteMessage,
+  cfGetDevices,
   cfGetMeta,
   cfGetPresence,
   cfPostPresence,
+  cfPullRelayEnvelopes,
+  cfPullRelayEvents,
   cfPutMeta,
+  cfRegisterDevice,
   cfSendBatch,
   cfSendMessage,
+  cfSendRelayEnvelopes,
+  cfSendRelayEvents,
   cfSyncMessages,
   cfUpdateStatus,
   checkCloudflareD1Ready,
+  checkCloudflareRelayReady,
   getCfLastSyncMs,
   setCfLastSyncMs,
 } from './lib/cfApi';
+import { fetchAndDecryptQrHistorySnapshot } from './lib/qrLink';
 import { LoginScreen } from './components/LoginScreen';
 import { LockScreen } from './components/LockScreen';
 import { ChatView } from './components/ChatView';
@@ -94,19 +105,219 @@ export const App: React.FC = () => {
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
   const [historyKey, setHistoryKey] = useState<string | null>(() => getSavedHistoryKeyBase64());
   const [cfD1Ready, setCfD1Ready] = useState(false);
+  const [cfRelayReady, setCfRelayReady] = useState(false);
+  const cfSelfDevicesRef = useRef<CfDeviceInfo[]>([]);
+  const cfPartnerDevicesRef = useRef<CfDeviceInfo[]>([]);
+  const lastCfDevicesFetchRef = useRef(0);
 
   useEffect(() => {
     if (!uid || isDemoMode) return;
     let active = true;
-    void checkCloudflareD1Ready(true).then((ready) => {
-      if (active) setCfD1Ready(ready);
-    });
+    void Promise.all([checkCloudflareRelayReady(true), checkCloudflareD1Ready(true)]).then(
+      ([relayOk, d1Ok]) => {
+        if (!active) return;
+        setCfRelayReady(relayOk);
+        setCfD1Ready(d1Ok || relayOk);
+      }
+    );
     return () => { active = false; };
   }, [uid, isDemoMode]);
 
-  // Cloudflare D1 live delta sync + presence loop (5M reads/day, 100K writes/day FREE — 0 Firestore usage!)
+  // WhatsApp-style Ephemeral E2EE Relay loop (NO passphrase, deleted from D1 immediately on ACK!)
   useEffect(() => {
-    if (!uid || !cfD1Ready || !historyKey || isDemoMode) return;
+    if (!uid || !cfRelayReady || isDemoMode) return;
+    let stopped = false;
+    const myDevId = `web:${getWebDeviceId()}`;
+    const pUid = partnerUidFor(uid);
+
+    const registerOnce = async () => {
+      try {
+        const token = await auth?.currentUser?.getIdToken(false);
+        if (!token) return;
+        const identity = await getOrCreateWebEcdhIdentity();
+        await cfRegisterDevice(myDevId, 'web', identity.publicKeySpkiBase64, token);
+        const devs = await cfGetDevices(token);
+        if (!stopped) {
+          cfSelfDevicesRef.current = devs.self;
+          cfPartnerDevicesRef.current = devs.partner;
+          lastCfDevicesFetchRef.current = Date.now();
+        }
+      } catch {
+        // Retry softly on next poll
+      }
+    };
+    void registerOnce();
+
+    const poll = async () => {
+      if (stopped || document.hidden) return;
+      try {
+        const token = await auth?.currentUser?.getIdToken(false);
+        if (!token) return;
+        const now = Date.now();
+
+        if (now - lastCfDevicesFetchRef.current >= 30_000) {
+          lastCfDevicesFetchRef.current = now;
+          const devs = await cfGetDevices(token).catch(() => null);
+          if (devs && !stopped) {
+            cfSelfDevicesRef.current = devs.self;
+            cfPartnerDevicesRef.current = devs.partner;
+          }
+        }
+
+        // 1. Pull ephemeral E2EE relay envelopes & IMMEDIATELY delete from D1!
+        const relayRes = await cfPullRelayEnvelopes(myDevId, token);
+        if (stopped) return;
+        if (relayRes.envelopes.length > 0) {
+          const ackIds: string[] = [];
+          const toPut: StoredMessage[] = [];
+          const deliveredIds: string[] = [];
+          for (const env of relayRes.envelopes) {
+            ackIds.push(env.id);
+            try {
+              const plain = await decryptEcdhMessage(env.ciphertext, env.senderPubKey, env.logicalId);
+              const payload = JSON.parse(plain) as {
+                t?: string;
+                body?: string;
+                fn?: string;
+                mt?: string;
+                sz?: number;
+                dur?: number;
+                mp?: string;
+                mk?: string;
+                th?: string;
+                rt?: ReplyReference;
+              };
+              let mediaDataUrl: string | undefined;
+              if (payload.mp && payload.mk) {
+                try {
+                  const encBytes = await downloadEncryptedMedia(payload.mp, token);
+                  const plainBytes = await decryptMediaBytes(encBytes, payload.mk, env.logicalId);
+                  const rawMime = (payload.mt || 'application/octet-stream').toLowerCase();
+                  const safeMime =
+                    rawMime.includes('html') || rawMime.includes('svg') || rawMime.includes('javascript')
+                      ? 'application/octet-stream'
+                      : rawMime;
+                  const ab = plainBytes.buffer.slice(plainBytes.byteOffset, plainBytes.byteOffset + plainBytes.byteLength) as ArrayBuffer;
+                  const blob = new Blob([ab], { type: safeMime });
+                  mediaDataUrl = await new Promise<string>((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(String(reader.result));
+                    reader.onerror = () => reject(reader.error);
+                    reader.readAsDataURL(blob);
+                  });
+                } catch {
+                  // Keep thumbnail if transient fetch error
+                }
+              }
+              const isMine = env.senderUid === uid || env.isSelfSync;
+              if (!isMine) deliveredIds.push(env.logicalId);
+              toPut.push({
+                id: env.logicalId,
+                senderUid: env.senderUid,
+                type: (payload.t as StoredMessage['type']) || 'TEXT',
+                timestamp: env.createdAt || now,
+                status: isMine ? 'SENT' : 'DELIVERED',
+                isDeleted: false,
+                expiresAt: env.expiresAt || now + 7 * 86400_000,
+                text: payload.body || '',
+                fileName: payload.fn,
+                mimeType: payload.mt,
+                sizeBytes: payload.sz,
+                durationMs: payload.dur,
+                mediaObjectPath: payload.mp || env.mediaObjectPath || undefined,
+                thumbnailBase64: payload.th,
+                mediaDataUrl,
+                replyTo: payload.rt,
+              });
+            } catch {
+              // Skip unreadable envelope
+            }
+          }
+          if (toPut.length > 0) {
+            await putMessages(toPut);
+            setMessages(await getAllMessages());
+          }
+          if (ackIds.length > 0) {
+            void cfAckRelayEnvelopes(ackIds, token).catch(() => undefined);
+          }
+          if (deliveredIds.length > 0 && pUid) {
+            const targets = cfPartnerDevicesRef.current.length > 0
+              ? cfPartnerDevicesRef.current
+              : [{ deviceId: 'android', platform: 'android' as const, pubKey: '', updatedAt: now }];
+            void cfSendRelayEvents(
+              targets.map((d) => ({
+                id: crypto.randomUUID(),
+                recipientUid: pUid,
+                targetDeviceId: d.deviceId,
+                eventType: 'DELIVERED' as const,
+                messageIds: deliveredIds,
+              })),
+              token
+            ).catch(() => undefined);
+          }
+        }
+
+        // 2. Pull ephemeral DELIVERED / SEEN / DELETE events & IMMEDIATELY delete from D1!
+        const evRes = await cfPullRelayEvents(myDevId, token);
+        if (evRes.events.length > 0 && !stopped) {
+          const ackEvIds: string[] = [];
+          const deliveredSet = new Set<string>();
+          const seenSet = new Set<string>();
+          const deletedSet = new Set<string>();
+          for (const ev of evRes.events) {
+            ackEvIds.push(ev.id);
+            for (const mid of ev.messageIds) {
+              if (ev.eventType === 'DELIVERED') deliveredSet.add(mid);
+              else if (ev.eventType === 'SEEN') seenSet.add(mid);
+              else if (ev.eventType === 'DELETE') deletedSet.add(mid);
+            }
+          }
+          if (deletedSet.size > 0) {
+            for (const id of deletedSet) await markMessageDeleted(id).catch(() => undefined);
+          }
+          if (deliveredSet.size > 0 || seenSet.size > 0 || deletedSet.size > 0) {
+            const updated = messagesRef.current.map((m) => {
+              if (deletedSet.has(m.id)) return { ...m, isDeleted: true, status: 'DELETED' as const, text: '' };
+              if (seenSet.has(m.id) && !m.isDeleted) return { ...m, status: 'SEEN' as const };
+              if (deliveredSet.has(m.id) && !m.isDeleted && m.status !== 'SEEN') return { ...m, status: 'DELIVERED' as const };
+              return m;
+            });
+            await putMessages(updated.filter((m) => deletedSet.has(m.id) || seenSet.has(m.id) || deliveredSet.has(m.id))).catch(() => undefined);
+            setMessages(updated);
+          }
+          void cfAckRelayEvents(ackEvIds, token).catch(() => undefined);
+        }
+
+        // 3. Presence: mostly GET (1 read), POST heartbeat at most once per 45s
+        const pRes = now - lastCfPresenceBeatRef.current >= 45_000
+          ? ((lastCfPresenceBeatRef.current = now), await cfPostPresence({ online: true }, token).catch(() => null))
+          : await cfGetPresence(token).catch(() => null);
+        if (pRes?.partner && !stopped) {
+          setPartnerPresence((prev) => ({
+            ...prev,
+            online: pRes.partner!.online,
+            lastSeen: pRes.partner!.lastSeen || prev.lastSeen,
+            typing: pRes.partner!.typing,
+            typingAt: pRes.partner!.typingAt,
+            displayName: pRes.partner!.displayName || prev.displayName,
+            photoBase64: pRes.partner!.photoBase64 || prev.photoBase64,
+          }));
+        }
+      } catch {
+        // Retry softly on next tick
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [uid, cfRelayReady, isDemoMode]);
+
+  // Legacy Cloudflare D1 history sync loop (only if Worker hasn't deployed relay endpoints yet)
+  useEffect(() => {
+    if (!uid || !cfD1Ready || cfRelayReady || !historyKey || isDemoMode) return;
     let stopped = false;
     const poll = async () => {
       if (stopped || document.hidden) return;
@@ -1189,10 +1400,12 @@ export const App: React.FC = () => {
       recordFirestoreWrites(1);
       return true;
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       console.warn('[ChatMate] Cloud message write failed:', err);
+      if (cfD1Ready) reportSendError(`Cloudflare D1 send failed: ${msg}`);
       return false;
     }
-  }, [uid, historyKey, isDemoMode, cfD1Ready]);
+  }, [uid, historyKey, isDemoMode, cfD1Ready, reportSendError]);
 
   const uploadMessagesToR2Archive = useCallback(async (
     list: StoredMessage[],
@@ -1372,24 +1585,63 @@ export const App: React.FC = () => {
   const handleQrLinked = useCallback(async (
     linkedUid: string,
     customToken: string,
-    historyKeyBase64: string | null
+    historyKeyBase64: string | null,
+    syncCtx?: { sessionId: string; androidEcdhPubKey: string; privateKey: CryptoKey }
   ) => {
     if (!auth) throw new Error('Firebase Web config is missing.');
     if (!isAllowedUser(linkedUid)) {
       throw new Error('This account is not authorized for ChatMate.');
     }
     setLoginError(null);
-    await signInWithCustomToken(auth, customToken);
+    const cred = await signInWithCustomToken(auth, customToken);
+    if (syncCtx?.androidEcdhPubKey) {
+      // WhatsApp-style one-time initial chat push from Phone -> PC (deleted from R2 immediately after!)
+      void cred.user.getIdToken(false).then(async (token) => {
+        const rows = await fetchAndDecryptQrHistorySnapshot(
+          syncCtx.sessionId,
+          syncCtx.privateKey,
+          syncCtx.androidEcdhPubKey,
+          token
+        );
+        if (rows.length === 0) return;
+        const expiresAt = Date.now() + 7 * 86400_000;
+        const converted: StoredMessage[] = rows
+          .map((r) => {
+            const id = String(r.id || '');
+            const s = String(r.s || '');
+            const ts = Number(r.ts || 0);
+            if (!id || !s || !ts) return null;
+            return {
+              id,
+              senderUid: s,
+              type: (String(r.t || 'TEXT') as StoredMessage['type']),
+              timestamp: ts,
+              status: s === linkedUid ? 'SENT' : 'SEEN',
+              isDeleted: false,
+              expiresAt,
+              text: typeof r.body === 'string' ? r.body : '',
+              fileName: typeof r.fn === 'string' ? r.fn : undefined,
+              mimeType: typeof r.mt === 'string' ? r.mt : undefined,
+              sizeBytes: typeof r.sz === 'number' ? r.sz : undefined,
+              durationMs: typeof r.dur === 'number' ? r.dur : undefined,
+              replyTo: r.rt as ReplyReference | undefined,
+            } as StoredMessage;
+          })
+          .filter(Boolean) as StoredMessage[];
+        if (converted.length > 0) {
+          await putMessages(converted);
+          setMessages(await getAllMessages());
+        }
+      }).catch(() => undefined);
+    }
     if (historyKeyBase64) {
       saveHistoryKeyBase64(historyKeyBase64);
       resetLastHistorySyncMs();
       setHistoryKey(historyKeyBase64);
       setRestorePromptDismissed(true);
       setShowRestorePrompt(false);
-      // Automatically pull R2 archive into IndexedDB right after QR link
-      void restoreMessagesFromR2Archive(undefined, historyKeyBase64, true).catch(() => undefined);
     }
-  }, [restoreMessagesFromR2Archive]);
+  }, []);
 
   const uploadMessagesToHistoryBatch = useCallback(async (
     list: StoredMessage[],
@@ -1603,19 +1855,15 @@ export const App: React.FC = () => {
     return derived;
   }, [uid, cfD1Ready]);
 
-  // Auto-prompt for Sync Passphrase on a new browser/device when cloud history exists
+  // Auto-prompt for Sync Passphrase only in legacy mode (WhatsApp relay mode needs NO passphrase!)
   useEffect(() => {
-    if (!uid || historyKey || isDemoMode || restorePromptDismissed) return;
+    if (!uid || historyKey || isDemoMode || restorePromptDismissed || cfRelayReady) return;
     let cancelled = false;
     void (async () => {
       try {
         if (cfD1Ready) {
-          const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
-          if (token) {
-            const meta = await cfGetMeta(HISTORY_CANARY_ID, token);
-            if (!cancelled && meta.exists) setShowRestorePrompt(true);
-            return;
-          }
+          if (!cancelled) setShowRestorePrompt(true);
+          return;
         }
         if (!db) return;
         const snap = await getDoc(doc(db, 'history', HISTORY_CANARY_ID));
@@ -1658,6 +1906,13 @@ export const App: React.FC = () => {
       };
       if (!isDemoMode) await putMessage(localMsg);
       setMessages((prev) => [...prev, localMsg]);
+      return;
+    }
+
+    if (cfD1Ready && !cfRelayReady && !historyKey) {
+      setRestorePromptDismissed(false);
+      setShowRestorePrompt(true);
+      reportSendError('Enter your Sync Passphrase to send & receive media via Cloudflare D1.');
       return;
     }
 
@@ -1705,6 +1960,80 @@ export const App: React.FC = () => {
         ...(replyTo ? { rt: replyTo } : {}),
       });
 
+      if (cfRelayReady) {
+        const pUid = partnerUidFor(uid);
+        if (pUid) {
+          if (cfPartnerDevicesRef.current.length === 0) {
+            const devs = await cfGetDevices(idToken).catch(() => null);
+            if (devs) {
+              cfSelfDevicesRef.current = devs.self;
+              cfPartnerDevicesRef.current = devs.partner;
+              lastCfDevicesFetchRef.current = Date.now();
+            }
+          }
+          const myDevId = `web:${getWebDeviceId()}`;
+          const partnerTargets = cfPartnerDevicesRef.current;
+          const ownOtherTargets = cfSelfDevicesRef.current.filter((d) => d.deviceId !== myDevId);
+          if (partnerTargets.length === 0 && ownOtherTargets.length === 0) {
+            reportSendError('Waiting for partner to open ChatMate once (auto-registers device key).');
+            const pendingMsg: StoredMessage = { ...localMsg, status: 'PENDING', uploadProgress: 1 };
+            await putMessage(pendingMsg);
+            setMessages((prev) => prev.map((m) => (m.id === logicalId ? pendingMsg : m)));
+            return;
+          }
+          const envelopes: Array<{
+            id: string;
+            logicalId: string;
+            recipientUid: string;
+            targetDeviceId: string;
+            isSelfSync?: boolean;
+            type: string;
+            senderPubKey: string;
+            ciphertext: string;
+            mediaObjectPath?: string;
+            createdAt: number;
+            expiresAt: number;
+          }> = [];
+          for (const d of partnerTargets) {
+            const enc = await encryptEcdhMessage(payloadJson, d.pubKey, logicalId);
+            envelopes.push({
+              id: `${logicalId}_p_${d.deviceId}`,
+              logicalId,
+              recipientUid: pUid,
+              targetDeviceId: d.deviceId,
+              isSelfSync: false,
+              type: media.type,
+              senderPubKey: enc.senderPublicKeySpkiBase64,
+              ciphertext: enc.ciphertextBase64,
+              mediaObjectPath: objectPath,
+              createdAt: now,
+              expiresAt,
+            });
+          }
+          for (const d of ownOtherTargets) {
+            const enc = await encryptEcdhMessage(payloadJson, d.pubKey, logicalId);
+            envelopes.push({
+              id: `${logicalId}_s_${d.deviceId}`,
+              logicalId,
+              recipientUid: uid,
+              targetDeviceId: d.deviceId,
+              isSelfSync: true,
+              type: media.type,
+              senderPubKey: enc.senderPublicKeySpkiBase64,
+              ciphertext: enc.ciphertextBase64,
+              mediaObjectPath: objectPath,
+              createdAt: now,
+              expiresAt,
+            });
+          }
+          await cfSendRelayEnvelopes(envelopes, idToken);
+          const finalMsg: StoredMessage = { ...localMsg, status: 'SENT', uploadProgress: 1 };
+          await putMessage(finalMsg);
+          setMessages((prev) => prev.map((m) => (m.id === logicalId ? finalMsg : m)));
+          return;
+        }
+      }
+
       const historyOk = await writeSingleHistoryDoc(
         localMsg,
         cfD1Ready
@@ -1718,8 +2047,8 @@ export const App: React.FC = () => {
               ...(replyTo ? { rt: replyTo } : {}),
             })
       );
-      const result = cfD1Ready && historyOk
-        ? { ok: true }
+      const result = cfD1Ready
+        ? { ok: historyOk }
         : await dispatchRelayPayload(logicalId, media.type, payloadJson, now, expiresAt, objectPath);
       const finalMsg: StoredMessage = {
         ...localMsg,
@@ -1774,15 +2103,97 @@ export const App: React.FC = () => {
     await putMessage(msg);
     setMessages((prev) => [...prev, msg]);
 
+    const payloadJson = JSON.stringify({
+      t: 'TEXT',
+      body: text,
+      ...(replyTo ? { rt: replyTo } : {}),
+    });
+    if (cfRelayReady) {
+      try {
+        const pUid = partnerUidFor(uid);
+        const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+        if (!token || !pUid) {
+          reportSendError('Auth token unavailable.');
+          return;
+        }
+        if (cfPartnerDevicesRef.current.length === 0) {
+          const devs = await cfGetDevices(token).catch(() => null);
+          if (devs) {
+            cfSelfDevicesRef.current = devs.self;
+            cfPartnerDevicesRef.current = devs.partner;
+            lastCfDevicesFetchRef.current = Date.now();
+          }
+        }
+        const myDevId = `web:${getWebDeviceId()}`;
+        const partnerTargets = cfPartnerDevicesRef.current;
+        const ownOtherTargets = cfSelfDevicesRef.current.filter((d) => d.deviceId !== myDevId);
+        if (partnerTargets.length === 0 && ownOtherTargets.length === 0) {
+          reportSendError('Waiting for partner to open ChatMate once (auto-registers device key).');
+          return;
+        }
+        const envelopes: Array<{
+          id: string;
+          logicalId: string;
+          recipientUid: string;
+          targetDeviceId: string;
+          isSelfSync?: boolean;
+          type: string;
+          senderPubKey: string;
+          ciphertext: string;
+          mediaObjectPath?: string;
+          createdAt: number;
+          expiresAt: number;
+        }> = [];
+        for (const d of partnerTargets) {
+          const enc = await encryptEcdhMessage(payloadJson, d.pubKey, logicalId);
+          envelopes.push({
+            id: `${logicalId}_p_${d.deviceId}`,
+            logicalId,
+            recipientUid: pUid,
+            targetDeviceId: d.deviceId,
+            isSelfSync: false,
+            type: 'TEXT',
+            senderPubKey: enc.senderPublicKeySpkiBase64,
+            ciphertext: enc.ciphertextBase64,
+            createdAt: now,
+            expiresAt,
+          });
+        }
+        for (const d of ownOtherTargets) {
+          const enc = await encryptEcdhMessage(payloadJson, d.pubKey, logicalId);
+          envelopes.push({
+            id: `${logicalId}_s_${d.deviceId}`,
+            logicalId,
+            recipientUid: uid,
+            targetDeviceId: d.deviceId,
+            isSelfSync: true,
+            type: 'TEXT',
+            senderPubKey: enc.senderPublicKeySpkiBase64,
+            ciphertext: enc.ciphertextBase64,
+            createdAt: now,
+            expiresAt,
+          });
+        }
+        await cfSendRelayEnvelopes(envelopes, token);
+        const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
+        await putMessage(sentMsg);
+        setMessages((prev) => prev.map((m) => (m.id === logicalId && m.status === 'PENDING' ? sentMsg : m)));
+      } catch (err) {
+        reportSendError(err instanceof Error ? `Relay send failed: ${err.message}` : 'Relay send failed.');
+      }
+      return;
+    }
+
+    if (cfD1Ready && !cfRelayReady && !historyKey) {
+      setRestorePromptDismissed(false);
+      setShowRestorePrompt(true);
+      reportSendError('Enter your Sync Passphrase to send & receive via Cloudflare D1.');
+      return;
+    }
     try {
-      const payloadJson = JSON.stringify({
-        t: 'TEXT',
-        body: text,
-        ...(replyTo ? { rt: replyTo } : {}),
-      });
       const historyOk = await writeSingleHistoryDoc(msg, payloadJson);
-      const result = cfD1Ready && historyOk
-        ? { ok: true }
+      const result = cfD1Ready
+        ? { ok: historyOk }
         : await dispatchRelayPayload(logicalId, 'TEXT', payloadJson, now, expiresAt);
       if (result.ok || historyOk) {
         const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
@@ -1864,6 +2275,25 @@ export const App: React.FC = () => {
     await putMessages(updatedList).catch(() => undefined);
     // Batch all unseen message IDs into ONE request (Cloudflare D1 when ready, else Firestore)
     const ids = unseen.map((m) => m.id);
+    if (cfRelayReady) {
+      const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+      if (token) {
+        const targets = cfPartnerDevicesRef.current.length > 0
+          ? cfPartnerDevicesRef.current
+          : [{ deviceId: 'android', platform: 'android' as const, pubKey: '', updatedAt: now }];
+        await cfSendRelayEvents(
+          targets.map((d) => ({
+            id: crypto.randomUUID(),
+            recipientUid: pUid,
+            targetDeviceId: d.deviceId,
+            eventType: 'SEEN' as const,
+            messageIds: ids.slice(0, 200),
+          })),
+          token
+        ).catch(() => undefined);
+        return;
+      }
+    }
     if (cfD1Ready) {
       const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
       if (token) {
@@ -1930,6 +2360,36 @@ export const App: React.FC = () => {
     );
     const pUid = uid ? partnerUidFor(uid) : null;
     if (!uid || !db || !pUid) return;
+    if (cfRelayReady) {
+      const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+      if (token) {
+        const myDevId = `web:${getWebDeviceId()}`;
+        const partnerTargets = cfPartnerDevicesRef.current.length > 0
+          ? cfPartnerDevicesRef.current
+          : [{ deviceId: 'android', platform: 'android' as const, pubKey: '', updatedAt: Date.now() }];
+        const ownOthers = cfSelfDevicesRef.current.filter((d) => d.deviceId !== myDevId);
+        const evs = [
+          ...partnerTargets.map((d) => ({
+            id: crypto.randomUUID(),
+            recipientUid: pUid,
+            targetDeviceId: d.deviceId,
+            eventType: 'DELETE' as const,
+            messageIds: [id],
+            isSelfSync: false,
+          })),
+          ...ownOthers.map((d) => ({
+            id: crypto.randomUUID(),
+            recipientUid: uid,
+            targetDeviceId: d.deviceId,
+            eventType: 'DELETE' as const,
+            messageIds: [id],
+            isSelfSync: true,
+          })),
+        ];
+        await cfSendRelayEvents(evs, token).catch(() => undefined);
+        return;
+      }
+    }
     if (cfD1Ready) {
       const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
       if (token) {
@@ -2146,8 +2606,12 @@ export const App: React.FC = () => {
       const q = getQuotaSnapshot();
       items.push({
         label: 'Cloudflare D1 Chat Sync',
-        state: cfD1Ready ? 'ok' : 'warn',
-        detail: cfD1Ready ? 'Active (5M reads · 100K writes/day FREE)' : 'Using Firestore fallback (bind CHAT_DB on Worker)',
+        state: cfRelayReady || cfD1Ready ? 'ok' : 'warn',
+        detail: cfRelayReady
+          ? 'WhatsApp Relay Mode (E2EE · 0 cloud history)'
+          : cfD1Ready
+            ? 'Active (5M reads · 100K writes/day FREE)'
+            : 'Using Firestore fallback (deploy updated worker.js)',
       });
       items.push({
         label: q.isWarning ? 'Firestore Quota WARNING (≥70%)' : 'Firestore Quota (Today)',
@@ -2623,10 +3087,10 @@ export const App: React.FC = () => {
             }}
           >
             <div style={{ fontSize: '18px', fontWeight: 700, color: '#fff' }}>
-              Restore your chats
+              Enable Cloud Sync
             </div>
             <div style={{ fontSize: '13px', lineHeight: '19px', color: 'rgba(255,255,255,0.68)' }}>
-              Enter your Sync Passphrase to automatically restore your encrypted chats (R2 archive + recent cloud history) and keep future messages synced automatically.
+              Enter your shared Sync Passphrase (min 6 chars) to encrypt, send, receive, and restore all messages via Cloudflare D1.
             </div>
             <input
               type="password"
@@ -2692,7 +3156,7 @@ export const App: React.FC = () => {
                   }
                 }}
               >
-                {restorePromptBusy ? 'Restoring…' : 'Restore'}
+                {restorePromptBusy ? 'Unlocking…' : 'Unlock'}
               </button>
             </div>
           </div>

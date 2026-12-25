@@ -22,6 +22,39 @@ data class CfMessageRow(
     val ciphertext: String
 )
 
+data class CfDeviceInfo(
+    val deviceId: String,
+    val platform: String,
+    val pubKey: String,
+    val updatedAt: Long
+)
+
+data class CfRelayEnvelope(
+    val id: String,
+    val logicalId: String,
+    val senderUid: String,
+    val recipientUid: String,
+    val targetDeviceId: String,
+    val isSelfSync: Boolean,
+    val type: String,
+    val senderPubKey: String,
+    val ciphertext: String,
+    val mediaObjectPath: String,
+    val createdAt: Long,
+    val expiresAt: Long
+)
+
+data class CfRelayEvent(
+    val id: String,
+    val senderUid: String,
+    val recipientUid: String,
+    val targetDeviceId: String,
+    val eventType: String,
+    val messageIds: List<String>,
+    val isSelfSync: Boolean,
+    val createdAt: Long
+)
+
 data class CfPartnerPresence(
     val online: Boolean,
     val lastSeen: Long,
@@ -45,6 +78,235 @@ class CloudflareChatClient(
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     @Volatile private var cachedD1Ready: Boolean? = null
     @Volatile private var cachedAtMs: Long = 0L
+
+    suspend fun isRelayModeReady(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        if (!AppConfig.isR2Configured) return@withContext false
+        val now = System.currentTimeMillis()
+        if (!force && cachedRelayReady != null && (now - cachedRelayAtMs) < 60_000L) {
+            return@withContext cachedRelayReady == true
+        }
+        runCatching {
+            val req = Request.Builder().url("${AppConfig.r2WorkerUrl}/health").get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching false
+                val obj = JSONObject(resp.body.string())
+                val ready = obj.optBoolean("relayMode", false)
+                cachedRelayReady = ready
+                cachedRelayAtMs = now
+                ready
+            }
+        }.getOrDefault(false)
+    }
+
+    @Volatile private var cachedRelayReady: Boolean? = null
+    @Volatile private var cachedRelayAtMs: Long = 0L
+
+    suspend fun registerDevice(deviceId: String, platform: String, pubKey: String, idToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject()
+                    .put("deviceId", deviceId)
+                    .put("platform", platform)
+                    .put("pubKey", pubKey)
+                    .toString()
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/devices/register")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF device register HTTP ${resp.code}")
+                }
+            }
+        }
+
+    suspend fun getDevices(idToken: String): Result<Pair<List<CfDeviceInfo>, List<CfDeviceInfo>>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/devices")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF devices HTTP ${resp.code}")
+                    val obj = JSONObject(resp.body.string())
+                    parseDeviceList(obj.optJSONArray("self")) to parseDeviceList(obj.optJSONArray("partner"))
+                }
+            }
+        }
+
+    suspend fun unlinkDevice(deviceId: String, idToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/devices/$deviceId")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .delete()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF unlink HTTP ${resp.code}")
+                }
+            }
+        }
+
+    suspend fun sendRelayEnvelopes(envelopes: List<JSONObject>, idToken: String): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (envelopes.isEmpty()) return@runCatching 0
+                val payload = JSONObject().put("envelopes", JSONArray(envelopes)).toString()
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/relay/send")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF relay send HTTP ${resp.code}: ${resp.body.string().take(120)}")
+                    JSONObject(resp.body.string()).optInt("queued", envelopes.size)
+                }
+            }
+        }
+
+    suspend fun pullRelayEnvelopes(deviceId: String, idToken: String): Result<List<CfRelayEnvelope>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/relay/pull?deviceId=$deviceId")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF relay pull HTTP ${resp.code}")
+                    val arr = JSONObject(resp.body.string()).optJSONArray("envelopes") ?: JSONArray()
+                    buildList(arr.length()) {
+                        for (i in 0 until arr.length()) {
+                            val r = arr.getJSONObject(i)
+                            add(
+                                CfRelayEnvelope(
+                                    id = r.optString("id"),
+                                    logicalId = r.optString("logicalId"),
+                                    senderUid = r.optString("senderUid"),
+                                    recipientUid = r.optString("recipientUid"),
+                                    targetDeviceId = r.optString("targetDeviceId"),
+                                    isSelfSync = r.optBoolean("isSelfSync", false),
+                                    type = r.optString("type", "TEXT"),
+                                    senderPubKey = r.optString("senderPubKey"),
+                                    ciphertext = r.optString("ciphertext"),
+                                    mediaObjectPath = r.optString("mediaObjectPath", ""),
+                                    createdAt = r.optLong("createdAt", 0L),
+                                    expiresAt = r.optLong("expiresAt", 0L)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun ackRelayEnvelopes(ids: List<String>, idToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (ids.isEmpty()) return@runCatching
+                val payload = JSONObject().put("ids", JSONArray(ids)).toString()
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/relay/ack")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF relay ack HTTP ${resp.code}")
+                }
+            }
+        }
+
+    suspend fun sendRelayEvents(events: List<JSONObject>, idToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (events.isEmpty()) return@runCatching
+                val payload = JSONObject().put("events", JSONArray(events)).toString()
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/events/send")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF events send HTTP ${resp.code}")
+                }
+            }
+        }
+
+    suspend fun pullRelayEvents(deviceId: String, idToken: String): Result<List<CfRelayEvent>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/events/pull?deviceId=$deviceId")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF events pull HTTP ${resp.code}")
+                    val arr = JSONObject(resp.body.string()).optJSONArray("events") ?: JSONArray()
+                    buildList(arr.length()) {
+                        for (i in 0 until arr.length()) {
+                            val r = arr.getJSONObject(i)
+                            val idsArr = r.optJSONArray("messageIds") ?: JSONArray()
+                            val msgIds = buildList(idsArr.length()) {
+                                for (j in 0 until idsArr.length()) add(idsArr.optString(j))
+                            }.filter { it.isNotBlank() }
+                            add(
+                                CfRelayEvent(
+                                    id = r.optString("id"),
+                                    senderUid = r.optString("senderUid"),
+                                    recipientUid = r.optString("recipientUid"),
+                                    targetDeviceId = r.optString("targetDeviceId"),
+                                    eventType = r.optString("eventType"),
+                                    messageIds = msgIds,
+                                    isSelfSync = r.optBoolean("isSelfSync", false),
+                                    createdAt = r.optLong("createdAt", 0L)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun ackRelayEvents(ids: List<String>, idToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (ids.isEmpty()) return@runCatching
+                val payload = JSONObject().put("ids", JSONArray(ids)).toString()
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/events/ack")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF events ack HTTP ${resp.code}")
+                }
+            }
+        }
+
+    private fun parseDeviceList(arr: JSONArray?): List<CfDeviceInfo> {
+        arr ?: return emptyList()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val r = arr.getJSONObject(i)
+                val id = r.optString("deviceId")
+                val pub = r.optString("pubKey")
+                if (id.isNotBlank() && pub.isNotBlank()) {
+                    add(
+                        CfDeviceInfo(
+                            deviceId = id,
+                            platform = r.optString("platform", "web"),
+                            pubKey = pub,
+                            updatedAt = r.optLong("updatedAt", 0L)
+                        )
+                    )
+                }
+            }
+        }
+    }
 
     suspend fun isD1Ready(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         if (!AppConfig.isR2Configured) return@withContext false

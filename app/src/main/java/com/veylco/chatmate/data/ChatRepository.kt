@@ -339,8 +339,12 @@ class ChatRepository(
         )
         items += SyncCheckItem(
             label = "Cloudflare D1 Chat Sync",
-            state = if (cfD1Active) SyncCheckState.OK else SyncCheckState.WARN,
-            detail = if (cfD1Active) "Active (5M reads · 100K writes/day FREE)" else "Using Firestore fallback (bind CHAT_DB on Worker)"
+            state = if (cfRelayActive || cfD1Active) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = when {
+                cfRelayActive -> "WhatsApp Relay Mode (E2EE · 0 cloud history)"
+                cfD1Active -> "Active (5M reads · 100K writes/day FREE)"
+                else -> "Using Firestore fallback (deploy updated worker.js)"
+            }
         )
         items += SyncCheckItem(
             label = if (q.isWarning) "Firestore Quota WARNING (≥70%)" else "Firestore Quota (Today)",
@@ -353,71 +357,191 @@ class ChatRepository(
 
     private var cfSyncJob: kotlinx.coroutines.Job? = null
     @Volatile private var cfD1Active: Boolean = false
+    @Volatile private var cfRelayActive: Boolean = false
     @Volatile private var cfLastPresenceBeatMs: Long = 0L
+    @Volatile private var cfLastDevicesFetchMs: Long = 0L
+    @Volatile private var cachedCfSelfDevices: List<com.veylco.chatmate.data.remote.CfDeviceInfo> = emptyList()
+    @Volatile private var cachedCfPartnerDevices: List<com.veylco.chatmate.data.remote.CfDeviceInfo> = emptyList()
+
+    fun isRelayModeActive(): Boolean = cfRelayActive
 
     private fun startCloudflareSyncLoop(myUid: String) {
         cfSyncJob?.cancel()
         cfSyncJob = scope.launch {
-            val ready = cfChatClient.isD1Ready(force = true)
-            cfD1Active = ready
-            if (!ready) return@launch
-            // Stop Firestore history listener once Cloudflare D1 is active (0 Firestore reads!)
-            historyListener?.remove()
-            historyListener = null
-            if (!historyCrypto.hasKey()) return@launch
+            val relayReady = cfChatClient.isRelayModeReady(force = true)
+            val d1Ready = relayReady || cfChatClient.isD1Ready(force = false)
+            cfRelayActive = relayReady
+            cfD1Active = d1Ready
+            if (!d1Ready) return@launch
+
+            // Stop Firestore listeners so we consume 0 Firestore reads/writes!
+            historyListener?.remove(); historyListener = null
+            if (relayReady) {
+                relayListener?.remove(); relayListener = null
+                eventsListener?.remove(); eventsListener = null
+                partnerListener?.remove(); partnerListener = null
+            }
+
+            // Register this phone's public ECDH key in D1 devices table (WhatsApp-style — no passphrase!)
+            if (relayReady) {
+                val initToken = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+                if (initToken != null) {
+                    cfChatClient.registerDevice("android", "android", ecdhBridge.publicKeySpkiBase64, initToken)
+                    cfChatClient.getDevices(initToken).onSuccess { (selfDevs, partnerDevs) ->
+                        cachedCfSelfDevices = selfDevs
+                        cachedCfPartnerDevices = partnerDevs
+                        cfLastDevicesFetchMs = System.currentTimeMillis()
+                    }
+                }
+            }
+
+            val partnerUid = AppConfig.partnerUidFor(myUid)
             while (true) {
                 runCatching {
                     val token = auth?.currentUser?.getIdToken(false)?.await()?.token ?: return@runCatching
-                    val since = prefs.getLong(KEY_CF_LAST_SYNC, 0L)
-                    val rows = cfChatClient.syncMessages(since, token, 500).getOrNull().orEmpty()
-                    if (rows.isNotEmpty()) {
-                        var maxUpd = since
-                        val toInsert = ArrayList<MessageEntity>(rows.size)
-                        val deliveredIds = mutableListOf<String>()
-                        for (row in rows) {
-                            if (row.updatedAt > maxUpd) maxUpd = row.updatedAt
-                            if (row.isDeleted) {
-                                val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), row.id)
-                                messageDao.markDeleted(row.id, empty)
-                                continue
+                    val now = System.currentTimeMillis()
+
+                    if (cfRelayActive) {
+                        // Refresh linked device public keys every 30s (1 tiny read)
+                        if (now - cfLastDevicesFetchMs >= 30_000L) {
+                            cfLastDevicesFetchMs = now
+                            cfChatClient.getDevices(token).onSuccess { (selfDevs, partnerDevs) ->
+                                cachedCfSelfDevices = selfDevs
+                                cachedCfPartnerDevices = partnerDevs
                             }
-                            if (row.senderUid == myUid) {
-                                when (row.status) {
-                                    "SEEN" -> messageDao.updateStatusIfNotDeleted(row.id, MessageStatus.SEEN.name)
-                                    "DELIVERED" -> messageDao.markDeliveredIfNotSeenOrDeleted(row.id)
-                                }
-                            } else if (row.status == "SENT") {
-                                deliveredIds.add(row.id)
-                            }
-                            val payload = runCatching {
-                                MessagePayload.fromJsonString(historyCrypto.decrypt(row.ciphertext, row.id))
-                            }.getOrNull() ?: continue
-                            toInsert.add(
-                                MessageEntity(
-                                    id = row.id,
-                                    senderUid = row.senderUid,
+                        }
+
+                        // 1. Pull ephemeral E2EE relay envelopes & IMMEDIATELY delete from D1 after saving locally!
+                        val envs = cfChatClient.pullRelayEnvelopes("android", token).getOrNull().orEmpty()
+                        if (envs.isNotEmpty()) {
+                            val ackIds = mutableListOf<String>()
+                            val deliveredBySender = mutableMapOf<String, MutableList<String>>()
+                            for (env in envs) {
+                                ackIds.add(env.id)
+                                val payload = runCatching {
+                                    MessagePayload.fromJsonString(
+                                        ecdhBridge.decrypt(env.ciphertext, env.senderPubKey, env.logicalId)
+                                    )
+                                }.getOrNull() ?: continue
+                                val entity = MessageEntity(
+                                    id = env.logicalId,
+                                    senderUid = env.senderUid,
                                     type = payload.type.name,
-                                    timestamp = row.createdAt,
-                                    status = when {
-                                        row.status == "SEEN" -> MessageStatus.SEEN.name
-                                        row.status == "DELIVERED" -> MessageStatus.DELIVERED.name
-                                        row.senderUid == myUid -> MessageStatus.SENT.name
-                                        else -> MessageStatus.DELIVERED.name
-                                    },
+                                    timestamp = env.createdAt.takeIf { it > 0L } ?: now,
+                                    status = if (env.isSelfSync || env.senderUid == myUid) MessageStatus.SENT.name else MessageStatus.DELIVERED.name,
                                     uploadProgress = 1f,
                                     isDeleted = false,
-                                    expiresAt = row.createdAt + AppConfig.RELAY_EXPIRY_MILLIS,
-                                    mediaObjectPath = payload.mediaObjectPath,
-                                    encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), row.id)
+                                    expiresAt = env.expiresAt.takeIf { it > 0L } ?: (now + AppConfig.RELAY_EXPIRY_MILLIS),
+                                    mediaObjectPath = payload.mediaObjectPath ?: env.mediaObjectPath.takeIf { it.isNotBlank() },
+                                    encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), env.logicalId)
                                 )
-                            )
+                                messageDao.insertIgnore(entity)
+                                if (!env.isSelfSync && env.senderUid != myUid) {
+                                    deliveredBySender.getOrPut(env.senderUid) { mutableListOf() }.add(env.logicalId)
+                                    NotificationHelper.showContentlessMessageNotification(context)
+                                    _partnerPresence.value = _partnerPresence.value.copy(typing = false)
+                                }
+                            }
+                            if (ackIds.isNotEmpty()) {
+                                cfChatClient.ackRelayEnvelopes(ackIds, token)
+                            }
+                            // Send batched DELIVERED ack back to sender's Android + linked Web devices
+                            if (deliveredBySender.isNotEmpty() && partnerUid != null) {
+                                val evList = mutableListOf<org.json.JSONObject>()
+                                val targets = cachedCfPartnerDevices.ifEmpty {
+                                    listOf(com.veylco.chatmate.data.remote.CfDeviceInfo("android", "android", "", now))
+                                }
+                                deliveredBySender.values.forEach { msgIds ->
+                                    targets.forEach { dev ->
+                                        evList.add(
+                                            org.json.JSONObject().apply {
+                                                put("id", UUID.randomUUID().toString())
+                                                put("recipientUid", partnerUid)
+                                                put("targetDeviceId", dev.deviceId)
+                                                put("eventType", "DELIVERED")
+                                                put("messageIds", org.json.JSONArray(msgIds))
+                                                put("isSelfSync", false)
+                                            }
+                                        )
+                                    }
+                                }
+                                if (evList.isNotEmpty()) cfChatClient.sendRelayEvents(evList, token)
+                            }
                         }
-                        if (toInsert.isNotEmpty()) messageDao.insertAllIgnore(toInsert)
-                        if (deliveredIds.isNotEmpty()) cfChatClient.updateStatus(deliveredIds, "DELIVERED", token)
-                        if (maxUpd > since) prefs.edit().putLong(KEY_CF_LAST_SYNC, maxUpd).apply()
+
+                        // 2. Pull ephemeral DELIVERED / SEEN / DELETE events & IMMEDIATELY delete from D1!
+                        val events = cfChatClient.pullRelayEvents("android", token).getOrNull().orEmpty()
+                        if (events.isNotEmpty()) {
+                            val ackEvIds = mutableListOf<String>()
+                            for (ev in events) {
+                                ackEvIds.add(ev.id)
+                                ev.messageIds.forEach { mid ->
+                                    when (ev.eventType) {
+                                        "DELIVERED" -> messageDao.markDeliveredIfNotSeenOrDeleted(mid)
+                                        "SEEN" -> messageDao.updateStatusIfNotDeleted(mid, MessageStatus.SEEN.name)
+                                        "DELETE" -> {
+                                            val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), mid)
+                                            messageDao.markDeleted(mid, empty)
+                                            mediaStore.deleteEncryptedMedia(mid)
+                                        }
+                                    }
+                                }
+                            }
+                            if (ackEvIds.isNotEmpty()) cfChatClient.ackRelayEvents(ackEvIds, token)
+                        }
+                    } else if (historyCrypto.hasKey()) {
+                        // Legacy D1 history mode (fallback if Worker hasn't been redeployed with relay endpoints yet)
+                        val since = prefs.getLong(KEY_CF_LAST_SYNC, 0L)
+                        val rows = cfChatClient.syncMessages(since, token, 500).getOrNull().orEmpty()
+                        if (rows.isNotEmpty()) {
+                            var maxUpd = since
+                            val toInsert = ArrayList<MessageEntity>(rows.size)
+                            val deliveredIds = mutableListOf<String>()
+                            for (row in rows) {
+                                if (row.updatedAt > maxUpd) maxUpd = row.updatedAt
+                                if (row.isDeleted) {
+                                    val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), row.id)
+                                    messageDao.markDeleted(row.id, empty)
+                                    continue
+                                }
+                                if (row.senderUid == myUid) {
+                                    when (row.status) {
+                                        "SEEN" -> messageDao.updateStatusIfNotDeleted(row.id, MessageStatus.SEEN.name)
+                                        "DELIVERED" -> messageDao.markDeliveredIfNotSeenOrDeleted(row.id)
+                                    }
+                                } else if (row.status == "SENT") {
+                                    deliveredIds.add(row.id)
+                                }
+                                val payload = runCatching {
+                                    MessagePayload.fromJsonString(historyCrypto.decrypt(row.ciphertext, row.id))
+                                }.getOrNull() ?: continue
+                                toInsert.add(
+                                    MessageEntity(
+                                        id = row.id,
+                                        senderUid = row.senderUid,
+                                        type = payload.type.name,
+                                        timestamp = row.createdAt,
+                                        status = when {
+                                            row.status == "SEEN" -> MessageStatus.SEEN.name
+                                            row.status == "DELIVERED" -> MessageStatus.DELIVERED.name
+                                            row.senderUid == myUid -> MessageStatus.SENT.name
+                                            else -> MessageStatus.DELIVERED.name
+                                        },
+                                        uploadProgress = 1f,
+                                        isDeleted = false,
+                                        expiresAt = row.createdAt + AppConfig.RELAY_EXPIRY_MILLIS,
+                                        mediaObjectPath = payload.mediaObjectPath,
+                                        encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), row.id)
+                                    )
+                                )
+                            }
+                            if (toInsert.isNotEmpty()) messageDao.insertAllIgnore(toInsert)
+                            if (deliveredIds.isNotEmpty()) cfChatClient.updateStatus(deliveredIds, "DELIVERED", token)
+                            if (maxUpd > since) prefs.edit().putLong(KEY_CF_LAST_SYNC, maxUpd).apply()
+                        }
                     }
-                    // Presence: mostly GET (1 read), POST heartbeat at most once per 45s to keep D1 writes tiny
-                    val now = System.currentTimeMillis()
+
+                    // 3. Presence: mostly GET (1 read), POST heartbeat at most once per 45s
                     val p = if (now - cfLastPresenceBeatMs >= 45_000L) {
                         cfLastPresenceBeatMs = now
                         cfChatClient.updatePresence(online = true, typing = null, idToken = token).getOrNull()
@@ -434,7 +558,7 @@ class ChatRepository(
                         )
                     }
                 }
-                kotlinx.coroutines.delay(3500L)
+                kotlinx.coroutines.delay(if (cfRelayActive) 2500L else 3500L)
             }
         }
     }
@@ -988,7 +1112,40 @@ class ChatRepository(
             storageClient.deleteObject(entity.mediaObjectPath, idToken)
         }
 
-        if (cfD1Active && idToken != null) {
+        if (cfRelayActive && idToken != null) {
+            val evs = mutableListOf<org.json.JSONObject>()
+            val partnerTargets = cachedCfPartnerDevices.ifEmpty {
+                listOf(com.veylco.chatmate.data.remote.CfDeviceInfo("android", "android", "", System.currentTimeMillis()))
+            }
+            partnerTargets.forEach { dev ->
+                evs.add(
+                    org.json.JSONObject().apply {
+                        put("id", UUID.randomUUID().toString())
+                        put("recipientUid", partnerUid)
+                        put("targetDeviceId", dev.deviceId)
+                        put("eventType", "DELETE")
+                        put("messageIds", org.json.JSONArray(listOf(messageId)))
+                        put("isSelfSync", false)
+                    }
+                )
+            }
+            cachedCfSelfDevices.filter { it.platform == "web" }.forEach { dev ->
+                evs.add(
+                    org.json.JSONObject().apply {
+                        put("id", UUID.randomUUID().toString())
+                        put("recipientUid", myUid)
+                        put("targetDeviceId", dev.deviceId)
+                        put("eventType", "DELETE")
+                        put("messageIds", org.json.JSONArray(listOf(messageId)))
+                        put("isSelfSync", true)
+                    }
+                )
+            }
+            if (evs.isNotEmpty() && cfChatClient.sendRelayEvents(evs, idToken).isSuccess) {
+                return
+            }
+        }
+        if (cfD1Active && !cfRelayActive && idToken != null) {
             if (cfChatClient.deleteMessage(messageId, idToken).isSuccess) {
                 return
             }
@@ -1036,6 +1193,26 @@ class ChatRepository(
         val ids = messageDao.getUnseenIncomingIds(myUid)
         if (ids.isEmpty()) return
         messageDao.markAllIncomingSeen(myUid)
+        if (cfRelayActive) {
+            val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token != null) {
+                val targets = cachedCfPartnerDevices.ifEmpty {
+                    listOf(com.veylco.chatmate.data.remote.CfDeviceInfo("android", "android", "", System.currentTimeMillis()))
+                }
+                val evs = targets.map { dev ->
+                    org.json.JSONObject().apply {
+                        put("id", UUID.randomUUID().toString())
+                        put("recipientUid", partnerUid)
+                        put("targetDeviceId", dev.deviceId)
+                        put("eventType", "SEEN")
+                        put("messageIds", org.json.JSONArray(ids.take(200)))
+                        put("isSelfSync", false)
+                    }
+                }
+                cfChatClient.sendRelayEvents(evs, token)
+                return
+            }
+        }
         if (cfD1Active) {
             val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
             if (token != null) {
@@ -1379,7 +1556,54 @@ class ChatRepository(
                     error("Could not link device (HTTP ${resp.code}): $err")
                 }
             }
+
+            // WhatsApp-style one-time local chat history push to newly linked PC (deleted from R2 right after PC downloads!)
+            scope.launch {
+                runCatching {
+                    val recent = messageDao.getAllOrdered().filter { !it.isDeleted }.takeLast(500)
+                    if (recent.isEmpty()) return@runCatching
+                    val arr = org.json.JSONArray()
+                    for (e in recent) {
+                        val p = runCatching {
+                            MessagePayload.fromJsonString(cryptoManager.decryptLocal(e.encryptedPayload, e.id))
+                        }.getOrNull() ?: continue
+                        arr.put(
+                            org.json.JSONObject().apply {
+                                put("id", e.id)
+                                put("s", e.senderUid)
+                                put("ts", e.timestamp)
+                                put("t", p.type.name)
+                                if (p.text.isNotEmpty()) put("body", p.text)
+                                p.fileName?.let { put("fn", it) }
+                                p.mimeType?.let { put("mt", it) }
+                                if (p.sizeBytes > 0L) put("sz", p.sizeBytes)
+                                if (p.durationMs > 0L) put("dur", p.durationMs)
+                                p.replyTo?.let { put("rt", it.toJsonObject()) }
+                            }
+                        )
+                    }
+                    if (arr.length() == 0) return@runCatching
+                    val encJson = ecdhBridge.encrypt(arr.toString(), pcPubKey, sessionId)
+                    val syncReq = okhttp3.Request.Builder()
+                        .url("${AppConfig.r2WorkerUrl}/link/sync/$sessionId")
+                        .addHeader("Authorization", "Bearer $idToken")
+                        .put(encJson.toByteArray(Charsets.UTF_8).let { bytes ->
+                            val octType = okhttp3.MediaType.Companion.run { "application/octet-stream".toMediaType() }
+                            okhttp3.RequestBody.Companion.run { bytes.toRequestBody(octType) }
+                        })
+                        .build()
+                    okhttp3.OkHttpClient().newCall(syncReq).execute().close()
+                }
+            }
+            Unit
         }
+    }
+
+    suspend fun isCloudflareD1Ready(): Boolean {
+        if (cfD1Active) return true
+        val ready = cfChatClient.isD1Ready(force = false)
+        if (ready) cfD1Active = true
+        return ready
     }
 
     suspend fun hasCloudHistoryCanary(): Boolean {
@@ -1695,47 +1919,152 @@ class ChatRepository(
         }
         _isOnline.value = true
 
-        // Cloudflare D1 path (5M reads/day, 100K writes/day FREE — 0 Firestore reads/writes!)
-        if (cfD1Active && historyCrypto.hasKey()) {
+        // WhatsApp-style Ephemeral E2EE Relay on Cloudflare D1 (NO passphrase needed, deleted on delivery!)
+        if (cfRelayActive) {
             val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
-            if (token != null) {
-                if (payload.mediaObjectPath != null) {
-                    messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, 0.05f)
-                    val encryptedBytes = mediaStore.readEncryptedBytes(entity.id) ?: run {
-                        messageDao.updateStatus(entity.id, MessageStatus.FAILED.name, 0f)
-                        _lastSendError.value = "Encrypted media file missing locally."
-                        return
-                    }
-                    val uploadResult = storageClient.uploadEncryptedObject(
-                        objectPath = payload.mediaObjectPath,
-                        encryptedBytes = encryptedBytes,
-                        firebaseIdToken = token,
-                        onProgress = { progress ->
-                            scope.launch {
-                                messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, progress)
-                            }
-                        }
-                    )
-                    if (uploadResult.isFailure) {
-                        val errMsg = uploadResult.exceptionOrNull()?.message ?: "Media upload failed."
-                        _lastSendError.value = "Media upload failed: $errMsg"
-                        messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
-                        return
-                    }
+            if (token == null) {
+                _lastSendError.value = "Auth token unavailable. Please sign in again."
+                return
+            }
+            if (payload.mediaObjectPath != null) {
+                messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, 0.05f)
+                val encryptedBytes = mediaStore.readEncryptedBytes(entity.id) ?: run {
+                    messageDao.updateStatus(entity.id, MessageStatus.FAILED.name, 0f)
+                    _lastSendError.value = "Encrypted media file missing locally."
+                    return
                 }
-                val cfSend = runCatching {
-                    val ct = historyCrypto.encrypt(payload.toJsonString(), entity.id)
-                    cfChatClient.sendMessage(entity.id, myUid, payload.type.name, entity.timestamp, ct, token).getOrThrow()
-                }
-                if (cfSend.isSuccess) {
-                    _lastSendError.value = null
-                    messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
-                    pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
-                        Log.w(TAG, err.message ?: "Push trigger failed")
+                val uploadResult = storageClient.uploadEncryptedObject(
+                    objectPath = payload.mediaObjectPath,
+                    encryptedBytes = encryptedBytes,
+                    firebaseIdToken = token,
+                    onProgress = { progress ->
+                        scope.launch { messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, progress) }
                     }
+                )
+                if (uploadResult.isFailure) {
+                    val errMsg = uploadResult.exceptionOrNull()?.message ?: "Media upload failed."
+                    _lastSendError.value = "Media upload failed: $errMsg"
+                    messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
                     return
                 }
             }
+            // Refresh device list if empty
+            if (cachedCfPartnerDevices.isEmpty()) {
+                cfChatClient.getDevices(token).onSuccess { (selfDevs, partnerDevs) ->
+                    cachedCfSelfDevices = selfDevs
+                    cachedCfPartnerDevices = partnerDevs
+                    cfLastDevicesFetchMs = System.currentTimeMillis()
+                }
+            }
+            val partnerTargets = cachedCfPartnerDevices
+            val ownWebTargets = cachedCfSelfDevices.filter { it.platform == "web" }
+            if (partnerTargets.isEmpty() && ownWebTargets.isEmpty()) {
+                _lastSendError.value = "Waiting for partner to open ChatMate once (auto-registers encryption key)."
+                return
+            }
+            val plainJson = payload.toJsonString()
+            val envelopes = mutableListOf<org.json.JSONObject>()
+            for (dev in partnerTargets) {
+                val ct = ecdhBridge.encrypt(plainJson, dev.pubKey, entity.id)
+                envelopes.add(
+                    org.json.JSONObject().apply {
+                        put("id", "${entity.id}_p_${dev.deviceId}")
+                        put("logicalId", entity.id)
+                        put("recipientUid", partnerUid)
+                        put("targetDeviceId", dev.deviceId)
+                        put("isSelfSync", false)
+                        put("type", payload.type.name)
+                        put("senderPubKey", ecdhBridge.publicKeySpkiBase64)
+                        put("ciphertext", ct)
+                        put("mediaObjectPath", payload.mediaObjectPath ?: "")
+                        put("createdAt", entity.timestamp)
+                        put("expiresAt", entity.expiresAt)
+                    }
+                )
+            }
+            for (dev in ownWebTargets) {
+                val ct = ecdhBridge.encrypt(plainJson, dev.pubKey, entity.id)
+                envelopes.add(
+                    org.json.JSONObject().apply {
+                        put("id", "${entity.id}_s_${dev.deviceId}")
+                        put("logicalId", entity.id)
+                        put("recipientUid", myUid)
+                        put("targetDeviceId", dev.deviceId)
+                        put("isSelfSync", true)
+                        put("type", payload.type.name)
+                        put("senderPubKey", ecdhBridge.publicKeySpkiBase64)
+                        put("ciphertext", ct)
+                        put("mediaObjectPath", payload.mediaObjectPath ?: "")
+                        put("createdAt", entity.timestamp)
+                        put("expiresAt", entity.expiresAt)
+                    }
+                )
+            }
+            val sendRes = cfChatClient.sendRelayEnvelopes(envelopes, token)
+            if (sendRes.isSuccess) {
+                _lastSendError.value = null
+                messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
+                pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
+                    Log.w(TAG, err.message ?: "Push trigger failed")
+                }
+            } else {
+                val errMsg = sendRes.exceptionOrNull()?.message ?: "Relay send failed"
+                _lastSendError.value = "Relay send failed: $errMsg"
+            }
+            return
+        }
+
+        // Legacy Cloudflare D1 history path (only if Worker hasn't deployed relay endpoints yet)
+        if (cfD1Active) {
+            if (!historyCrypto.hasKey()) {
+                _lastSendError.value = "Sync Passphrase required — enter it in the popup or Settings → Backup to send via Cloudflare D1."
+                return
+            }
+            val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token == null) {
+                _lastSendError.value = "Auth token unavailable. Please sign in again."
+                return
+            }
+            if (payload.mediaObjectPath != null) {
+                messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, 0.05f)
+                val encryptedBytes = mediaStore.readEncryptedBytes(entity.id) ?: run {
+                    messageDao.updateStatus(entity.id, MessageStatus.FAILED.name, 0f)
+                    _lastSendError.value = "Encrypted media file missing locally."
+                    return
+                }
+                val uploadResult = storageClient.uploadEncryptedObject(
+                    objectPath = payload.mediaObjectPath,
+                    encryptedBytes = encryptedBytes,
+                    firebaseIdToken = token,
+                    onProgress = { progress ->
+                        scope.launch {
+                            messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, progress)
+                        }
+                    }
+                )
+                if (uploadResult.isFailure) {
+                    val errMsg = uploadResult.exceptionOrNull()?.message ?: "Media upload failed."
+                    _lastSendError.value = "Media upload failed: $errMsg"
+                    messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
+                    return
+                }
+            }
+            val cfSend = runCatching {
+                val ct = historyCrypto.encrypt(payload.toJsonString(), entity.id)
+                cfChatClient.sendMessage(entity.id, myUid, payload.type.name, entity.timestamp, ct, token).getOrThrow()
+            }
+            if (cfSend.isSuccess) {
+                _lastSendError.value = null
+                messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
+                pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
+                    Log.w(TAG, err.message ?: "Push trigger failed")
+                }
+            } else {
+                val errMsg = cfSend.exceptionOrNull()?.message ?: "Unknown error"
+                Log.e(TAG, "Cloudflare D1 send failed: $errMsg")
+                _lastSendError.value = "Cloudflare D1 send failed: $errMsg"
+            }
+            return
         }
 
         // Use cached partner presence from our live listener (0 extra Firestore .get() reads per message!)

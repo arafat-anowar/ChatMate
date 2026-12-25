@@ -9,7 +9,12 @@ import {
 } from '../lib/qrLink';
 
 interface LoginScreenProps {
-  onLinked: (uid: string, customToken: string, historyKeyBase64: string | null) => Promise<void>;
+  onLinked: (
+    uid: string,
+    customToken: string,
+    historyKeyBase64: string | null,
+    syncCtx?: { sessionId: string; androidEcdhPubKey: string; privateKey: CryptoKey }
+  ) => Promise<void>;
   onStartDemoPreview?: () => void;
   error: string | null;
 }
@@ -94,7 +99,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             clearTimers();
             setStatus('linking');
             try {
-              await onLinked(res.uid, res.customToken, res.historyKeyBase64);
+              await onLinked(res.uid, res.customToken, res.historyKeyBase64, {
+                sessionId: res.sessionId,
+                androidEcdhPubKey: res.androidEcdhPubKey,
+                privateKey: res.privateKey,
+              });
             } catch (linkErr) {
               if (!mountedRef.current) return;
               setStatus('error');
