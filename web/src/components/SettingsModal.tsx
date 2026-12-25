@@ -32,14 +32,17 @@ interface SettingsModalProps {
   onRunDiagnostics: () => Promise<void>;
   onCleanOldDevices: () => Promise<void>;
   historySyncEnabled: boolean;
+  r2Configured: boolean;
   onEnableHistorySync: (passphrase: string) => Promise<void>;
   onDisableHistorySync: () => void;
   onUploadLocalToHistory: (onProgress: (done: number, total: number) => void) => Promise<void>;
+  onArchiveToR2: (onLabel: (label: string) => void) => Promise<void>;
+  onRestoreFromR2: (onLabel: (label: string) => void) => Promise<void>;
   onParseInstagramFiles: (files: FileList | File[]) => Promise<ParsedInstagramBundle>;
   onImportInstagramBundle: (
     bundle: ParsedInstagramBundle,
     myIgName: string,
-    onProgress: (done: number, total: number) => void
+    onProgress: (done: number, total: number, label?: string) => void
   ) => Promise<void>;
   onWipeLocalChats: () => Promise<void>;
   onClose: () => void;
@@ -69,9 +72,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRunDiagnostics,
   onCleanOldDevices,
   historySyncEnabled,
+  r2Configured,
   onEnableHistorySync,
   onDisableHistorySync,
   onUploadLocalToHistory,
+  onArchiveToR2,
+  onRestoreFromR2,
   onParseInstagramFiles,
   onImportInstagramBundle,
   onWipeLocalChats,
@@ -740,33 +746,75 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    style={{ height: '40px' }}
-                    disabled={syncBusy}
-                    onClick={async () => {
-                      setSyncBusy(true);
-                      setSyncProgress('Preparing upload…');
-                      try {
-                        await onUploadLocalToHistory((done, total) =>
-                          setSyncProgress(`Syncing ${done} / ${total}…`)
-                        );
-                      } finally {
-                        setSyncBusy(false);
-                        setSyncProgress(null);
-                      }
-                    }}
-                  >
-                    <CloudUpload size={15} /> {syncProgress || 'Upload all local messages to Cloud'}
-                  </button>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {r2Configured && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ height: '40px' }}
+                          disabled={syncBusy}
+                          onClick={async () => {
+                            setSyncBusy(true);
+                            setSyncProgress('Compressing archive…');
+                            try {
+                              await onArchiveToR2((label) => setSyncProgress(label));
+                            } finally {
+                              setSyncBusy(false);
+                              setSyncProgress(null);
+                            }
+                          }}
+                        >
+                          <CloudUpload size={15} /> {syncProgress || 'Archive all to Cloudflare R2 (1 write)'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ height: '40px' }}
+                          disabled={syncBusy}
+                          onClick={async () => {
+                            setSyncBusy(true);
+                            setSyncProgress('Checking R2 archive…');
+                            try {
+                              await onRestoreFromR2((label) => setSyncProgress(label));
+                            } finally {
+                              setSyncBusy(false);
+                              setSyncProgress(null);
+                            }
+                          }}
+                        >
+                          <CloudDownload size={15} /> Restore archive from Cloudflare R2
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ height: '40px' }}
+                      disabled={syncBusy}
+                      onClick={async () => {
+                        setSyncBusy(true);
+                        setSyncProgress('Preparing upload…');
+                        try {
+                          await onUploadLocalToHistory((done, total) =>
+                            setSyncProgress(`Syncing ${done} / ${total}…`)
+                          );
+                        } finally {
+                          setSyncBusy(false);
+                          setSyncProgress(null);
+                        }
+                      }}
+                    >
+                      <CloudUpload size={15} /> {syncProgress || 'Upload local messages to Firestore'}
+                    </button>
+                  </div>
                 )}
               </div>
 
               {sectionLabel('IMPORT INSTAGRAM BACKUP FOLDER')}
               <div style={{ ...cardStyle, padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div style={{ fontSize: '12px', lineHeight: '17px', color: 'var(--hint)' }}>
-                  Select your Instagram export chat folder (contains <code>message_1.json</code>, etc.). Bangla text &amp; emojis are auto-decoded. When Cloud Sync is enabled, imported messages upload straight to Firestore in encrypted batches.
+                  Select your Instagram export chat folder (contains <code>message_1.json</code>, etc.). Bangla text &amp; emojis are auto-decoded. With Cloudflare R2 + Cloud Sync active, the entire chat uploads as <b>1 encrypted compressed file (1 Firestore write)</b>!
                 </div>
                 <input
                   ref={igFolderRef}
@@ -853,8 +901,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setSyncBusy(true);
                         setSyncProgress('Importing…');
                         try {
-                          await onImportInstagramBundle(igBundle, igMyName, (done, total) =>
-                            setSyncProgress(`Uploading ${done} / ${total}…`)
+                          await onImportInstagramBundle(igBundle, igMyName, (done, total, label) =>
+                            setSyncProgress(label || `Uploading ${done} / ${total}…`)
                           );
                           setIgBundle(null);
                         } finally {

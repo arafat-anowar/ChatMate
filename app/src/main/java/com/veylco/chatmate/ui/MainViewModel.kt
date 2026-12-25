@@ -163,6 +163,44 @@ class MainViewModel(
         }
     }
 
+    fun archiveHistoryToR2() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Preparing R2 archive…")
+            val result = repository.archiveHistoryToR2 { label ->
+                _settingsState.value = SettingsUiState(isBusy = true, statusMessage = label)
+            }
+            _settingsState.value = if (result.isSuccess) {
+                val (count, bytes) = result.getOrDefault(0 to 0L)
+                val mb = String.format(java.util.Locale.US, "%.2f", bytes / (1024.0 * 1024.0))
+                SettingsUiState(statusMessage = "Archived $count msgs to Cloudflare R2 ($mb MB · 1 Firestore write)!")
+            } else {
+                SettingsUiState(
+                    statusMessage = result.exceptionOrNull()?.message ?: "R2 archive failed.",
+                    isError = true
+                )
+            }
+            runSyncDiagnostics()
+        }
+    }
+
+    fun restoreHistoryFromR2() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Checking R2 archive…")
+            val result = repository.restoreHistoryFromR2 { label ->
+                _settingsState.value = SettingsUiState(isBusy = true, statusMessage = label)
+            }
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = "Restored ${result.getOrDefault(0)} encrypted message(s) from Cloudflare R2!")
+            } else {
+                SettingsUiState(
+                    statusMessage = result.exceptionOrNull()?.message ?: "R2 restore failed.",
+                    isError = true
+                )
+            }
+            runSyncDiagnostics()
+        }
+    }
+
     fun cleanOldWebDevices() {
         viewModelScope.launch {
             val result = repository.cleanOldWebDevices()

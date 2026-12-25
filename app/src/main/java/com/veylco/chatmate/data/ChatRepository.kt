@@ -1126,6 +1126,177 @@ class ChatRepository(
         uploaded
     }
 
+    suspend fun archiveHistoryToR2(onProgress: (String) -> Unit): Result<Pair<Int, Long>> = runCatching {
+        val myUid = _currentUid.value ?: error("Not signed in.")
+        val partnerUid = AppConfig.partnerUidFor(myUid) ?: error("Partner UID not configured.")
+        val db = firestore ?: error("Firebase is not initialized.")
+        require(historyCrypto.hasKey()) { "Enable Cloud History Sync passphrase first." }
+        require(AppConfig.isR2Configured) { "Cloudflare R2 is not configured (add R2_WORKER_URL to local.properties)." }
+
+        val allowed = setOf(myUid, partnerUid)
+        val items = messageDao.getAllOrdered().filter { !it.isDeleted && it.senderUid in allowed }
+        require(items.isNotEmpty()) { "No messages to archive." }
+
+        onProgress("Compressing ${items.size} messages…")
+        val arr = org.json.JSONArray()
+        for (entity in items) {
+            val payload = runCatching {
+                MessagePayload.fromJsonString(cryptoManager.decryptLocal(entity.encryptedPayload, entity.id))
+            }.getOrNull() ?: continue
+            val obj = org.json.JSONObject().apply {
+                put("id", entity.id)
+                put("s", entity.senderUid)
+                put("ts", entity.timestamp)
+                put("t", payload.type.name)
+                if (payload.text.isNotEmpty()) put("body", payload.text)
+                payload.fileName?.let { put("fn", it) }
+                payload.mimeType?.let { put("mt", it) }
+                if (payload.sizeBytes > 0L) put("sz", payload.sizeBytes)
+                if (payload.durationMs > 0L) put("dur", payload.durationMs)
+                payload.replyTo?.let { put("rt", it.toJsonObject()) }
+            }
+            arr.put(obj)
+        }
+        val count = arr.length()
+        require(count > 0) { "No readable messages to archive." }
+
+        val archiveId = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val objectPath = "$myUid/archive_$archiveId.enc"
+        val encBytes = historyCrypto.encryptArchiveBytes(arr.toString(), archiveId)
+        require(encBytes.size <= 24 * 1024 * 1024) { "Archive exceeds 24 MB single-file limit." }
+
+        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+            ?: error("Auth token unavailable. Sign in again.")
+
+        val mbText = String.format(java.util.Locale.US, "%.2f", encBytes.size / (1024.0 * 1024.0))
+        onProgress("Uploading $mbText MB to R2…")
+        storageClient.uploadEncryptedObject(objectPath, encBytes, token) { frac ->
+            onProgress("Uploading to R2… ${(frac * 100).toInt()}%")
+        }.getOrThrow()
+
+        onProgress("Updating encrypted archive pointer…")
+        val archRef = db.collection("history").document(HistoryCrypto.ARCHIVE_ID)
+        val existingSnap = archRef.get().await()
+        quotaTracker.recordReads(1)
+        val archives = org.json.JSONArray()
+        if (existingSnap.exists()) {
+            val oldCt = existingSnap.getString("ciphertext").orEmpty()
+            if (oldCt.isNotBlank()) {
+                runCatching {
+                    val oldJson = org.json.JSONObject(historyCrypto.decrypt(oldCt, HistoryCrypto.ARCHIVE_ID))
+                    val oldArr = oldJson.optJSONArray("archives")
+                    if (oldArr != null) {
+                        for (i in 0 until oldArr.length()) archives.put(oldArr.getJSONObject(i))
+                    }
+                }
+            }
+        }
+        val now = System.currentTimeMillis()
+        archives.put(
+            org.json.JSONObject().apply {
+                put("archiveId", archiveId)
+                put("objectPath", objectPath)
+                put("count", count)
+                put("createdAt", now)
+            }
+        )
+        val trimmed = org.json.JSONArray()
+        val startIdx = maxOf(0, archives.length() - 50)
+        for (i in startIdx until archives.length()) trimmed.put(archives.getJSONObject(i))
+
+        val ptrCt = historyCrypto.encrypt(
+            org.json.JSONObject().put("archives", trimmed).toString(),
+            HistoryCrypto.ARCHIVE_ID
+        )
+        archRef.set(
+            mapOf(
+                "id" to HistoryCrypto.ARCHIVE_ID,
+                "senderUid" to myUid,
+                "type" to "ARCHIVE",
+                "createdAt" to now,
+                "updatedAt" to now,
+                "isDeleted" to false,
+                "ciphertext" to ptrCt
+            )
+        ).await()
+        quotaTracker.recordWrites(1)
+        count to encBytes.size.toLong()
+    }
+
+    suspend fun restoreHistoryFromR2(onProgress: (String) -> Unit): Result<Int> = runCatching {
+        val myUid = _currentUid.value ?: error("Not signed in.")
+        val db = firestore ?: error("Firebase is not initialized.")
+        require(historyCrypto.hasKey()) { "Enable Cloud History Sync passphrase first." }
+        require(AppConfig.isR2Configured) { "Cloudflare R2 is not configured (add R2_WORKER_URL to local.properties)." }
+
+        onProgress("Reading archive index…")
+        val archSnap = db.collection("history").document(HistoryCrypto.ARCHIVE_ID).get().await()
+        quotaTracker.recordReads(1)
+        require(archSnap.exists()) { "No R2 history archive found yet." }
+        val ct = archSnap.getString("ciphertext").orEmpty()
+        val meta = org.json.JSONObject(historyCrypto.decrypt(ct, HistoryCrypto.ARCHIVE_ID))
+        val archives = meta.optJSONArray("archives") ?: error("R2 history archive list is empty.")
+        require(archives.length() > 0) { "R2 history archive list is empty." }
+
+        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+            ?: error("Auth token unavailable. Sign in again.")
+
+        var totalRestored = 0
+        for (idx in 0 until archives.length()) {
+            val entry = archives.getJSONObject(idx)
+            val archiveId = entry.optString("archiveId")
+            val objectPath = entry.optString("objectPath")
+            if (archiveId.isBlank() || objectPath.isBlank()) continue
+
+            onProgress("Downloading archive ${idx + 1}/${archives.length()} from R2…")
+            val encBytes = storageClient.downloadEncryptedObject(objectPath, token).getOrThrow()
+            onProgress("Decrypting archive ${idx + 1}/${archives.length()}…")
+            val jsonText = historyCrypto.decryptArchiveBytes(encBytes, archiveId)
+            val rows = org.json.JSONArray(jsonText)
+            val batch = ArrayList<MessageEntity>(2000)
+            for (i in 0 until rows.length()) {
+                val r = rows.getJSONObject(i)
+                val id = r.optString("id")
+                val s = r.optString("s")
+                val ts = r.optLong("ts", 0L)
+                if (id.isBlank() || s.isBlank() || ts <= 0L) continue
+                val payload = MessagePayload(
+                    type = MessageType.from(r.optString("t", "TEXT")),
+                    text = r.optString("body", ""),
+                    fileName = r.optString("fn").takeIf { it.isNotBlank() },
+                    mimeType = r.optString("mt").takeIf { it.isNotBlank() },
+                    sizeBytes = r.optLong("sz", 0L),
+                    durationMs = r.optLong("dur", 0L),
+                    replyTo = ReplyReference.fromJsonObject(r.optJSONObject("rt"))
+                )
+                batch.add(
+                    MessageEntity(
+                        id = id,
+                        senderUid = s,
+                        type = payload.type.name,
+                        timestamp = ts,
+                        status = if (s == myUid) MessageStatus.SENT.name else MessageStatus.SEEN.name,
+                        uploadProgress = 1f,
+                        isDeleted = false,
+                        expiresAt = ts + AppConfig.RELAY_EXPIRY_MILLIS,
+                        mediaObjectPath = null,
+                        encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), id)
+                    )
+                )
+                if (batch.size >= 2000) {
+                    messageDao.insertAllIgnore(batch)
+                    totalRestored += batch.size
+                    batch.clear()
+                }
+            }
+            if (batch.isNotEmpty()) {
+                messageDao.insertAllIgnore(batch)
+                totalRestored += batch.size
+            }
+        }
+        totalRestored
+    }
+
     private fun startHistoryListener(myUid: String) {
         historyListener?.remove()
         historyListener = null
@@ -1150,7 +1321,7 @@ class ChatRepository(
                 for (ch in changes) {
                     val doc = ch.document
                     val docId = doc.id
-                    if (docId == HistoryCrypto.CANARY_ID) continue
+                    if (docId == HistoryCrypto.CANARY_ID || docId == HistoryCrypto.ARCHIVE_ID) continue
                     val updatedAt = doc.getLong("updatedAt") ?: doc.getLong("createdAt") ?: 0L
                     if (updatedAt > maxUpdated) maxUpdated = updatedAt
                     val isDeleted = doc.getBoolean("isDeleted") ?: false

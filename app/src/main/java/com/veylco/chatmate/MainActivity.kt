@@ -204,6 +204,8 @@ class MainActivity : FragmentActivity() {
                             onEnableHistorySync = viewModel::enableHistorySync,
                             onDisableHistorySync = viewModel::disableHistorySync,
                             onUploadLocalHistory = viewModel::uploadLocalHistoryToCloud,
+                            onArchiveToR2 = viewModel::archiveHistoryToR2,
+                            onRestoreFromR2 = viewModel::restoreHistoryFromR2,
                             onBack = viewModel::closeSettings,
                             onPickProfilePhoto = ::onProfilePhotoRequested,
                             onRemoveProfilePhoto = viewModel::removeProfilePhoto,

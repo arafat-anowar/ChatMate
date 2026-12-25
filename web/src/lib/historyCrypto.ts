@@ -6,6 +6,7 @@ const STORAGE_LAST_SYNC = 'chatmate_history_last_sync_ms';
 const PBKDF2_ITERATIONS = 100_000;
 export const HISTORY_CANARY_ID = '_meta';
 export const HISTORY_CANARY_TEXT = 'CHATMATE_HISTORY_OK_V1';
+export const HISTORY_ARCHIVE_ID = '_archive';
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -147,4 +148,59 @@ export async function decryptHistoryPayload(
     toArrayBuffer(ct)
   );
   return new TextDecoder().decode(plain);
+}
+
+/** GZIP-compresses a UTF-8 JSON string and encrypts it to raw binary [12B IV][AES-256-GCM CT] (AAD = archiveId). */
+export async function encryptArchiveBytes(
+  jsonText: string,
+  archiveId: string,
+  keyBase64: string
+): Promise<Uint8Array> {
+  const key = await importAesKey(keyBase64);
+  const rawBytes = new TextEncoder().encode(jsonText);
+  const cs = new CompressionStream('gzip');
+  const outPromise = new Response(cs.readable).arrayBuffer();
+  const writer = cs.writable.getWriter();
+  await writer.write(toArrayBuffer(rawBytes));
+  await writer.close();
+  const gzBuf = await outPromise;
+
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = new TextEncoder().encode(archiveId);
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
+      key,
+      gzBuf
+    )
+  );
+  const combined = new Uint8Array(iv.length + ct.length);
+  combined.set(iv, 0);
+  combined.set(ct, iv.length);
+  return combined;
+}
+
+/** Decrypts raw binary [12B IV][AES-256-GCM CT] (AAD = archiveId) and GZIP-decompresses to UTF-8 JSON string. */
+export async function decryptArchiveBytes(
+  encryptedBytes: Uint8Array,
+  archiveId: string,
+  keyBase64: string
+): Promise<string> {
+  if (encryptedBytes.length <= 12) throw new Error('Invalid archive blob.');
+  const key = await importAesKey(keyBase64);
+  const iv = encryptedBytes.subarray(0, 12);
+  const ct = encryptedBytes.subarray(12);
+  const aad = new TextEncoder().encode(archiveId);
+  const gzBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
+    key,
+    toArrayBuffer(ct)
+  );
+  const ds = new DecompressionStream('gzip');
+  const plainPromise = new Response(ds.readable).arrayBuffer();
+  const writer = ds.writable.getWriter();
+  await writer.write(gzBuf);
+  await writer.close();
+  const plainBuf = await plainPromise;
+  return new TextDecoder().decode(plainBuf);
 }

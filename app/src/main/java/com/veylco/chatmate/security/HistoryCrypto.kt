@@ -2,7 +2,11 @@ package com.veylco.chatmate.security
 
 import android.content.Context
 import android.util.Base64
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.security.SecureRandom
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -95,6 +99,37 @@ class HistoryCrypto(
         return String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 
+    /** GZIP-compresses a UTF-8 JSON string and encrypts to raw binary [12B IV][AES-256-GCM CT] (AAD = archiveId). */
+    fun encryptArchiveBytes(jsonText: String, archiveId: String, overrideKey: ByteArray? = null): ByteArray {
+        val keyBytes = overrideKey ?: getKeyBytes() ?: error("Cloud history sync key is not set.")
+        val gzOut = ByteArrayOutputStream()
+        GZIPOutputStream(gzOut).use { it.write(jsonText.toByteArray(Charsets.UTF_8)) }
+        val gzBytes = gzOut.toByteArray()
+
+        val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+        cipher.updateAAD(archiveId.toByteArray(Charsets.UTF_8))
+        val ct = cipher.doFinal(gzBytes)
+        return ByteArray(iv.size + ct.size).apply {
+            System.arraycopy(iv, 0, this, 0, iv.size)
+            System.arraycopy(ct, 0, this, iv.size, ct.size)
+        }
+    }
+
+    /** Decrypts raw binary [12B IV][AES-256-GCM CT] (AAD = archiveId) and GZIP-decompresses to UTF-8 JSON string. */
+    fun decryptArchiveBytes(encryptedBytes: ByteArray, archiveId: String, overrideKey: ByteArray? = null): String {
+        val keyBytes = overrideKey ?: getKeyBytes() ?: error("Cloud history sync key is not set.")
+        require(encryptedBytes.size > 12) { "Invalid archive blob." }
+        val iv = encryptedBytes.copyOfRange(0, 12)
+        val ct = encryptedBytes.copyOfRange(12, encryptedBytes.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+        cipher.updateAAD(archiveId.toByteArray(Charsets.UTF_8))
+        val gzBytes = cipher.doFinal(ct)
+        return GZIPInputStream(ByteArrayInputStream(gzBytes)).use { it.readBytes().toString(Charsets.UTF_8) }
+    }
+
     private fun getKeyBytes(): ByteArray? {
         val sealedB64 = prefs.getString(KEY_SEALED, null) ?: return null
         return runCatching {
@@ -111,5 +146,6 @@ class HistoryCrypto(
         private const val PBKDF2_ITERATIONS = 100_000
         const val CANARY_ID = "_meta"
         const val CANARY_TEXT = "CHATMATE_HISTORY_OK_V1"
+        const val ARCHIVE_ID = "_archive"
     }
 }

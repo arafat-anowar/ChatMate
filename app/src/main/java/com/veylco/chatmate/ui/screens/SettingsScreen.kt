@@ -101,6 +101,8 @@ fun SettingsScreen(
     onEnableHistorySync: (String) -> Unit,
     onDisableHistorySync: () -> Unit,
     onUploadLocalHistory: () -> Unit,
+    onArchiveToR2: () -> Unit,
+    onRestoreFromR2: () -> Unit,
     onBack: () -> Unit,
     onPickProfilePhoto: () -> Unit,
     onRemoveProfilePhoto: () -> Unit,
@@ -586,11 +588,29 @@ fun SettingsScreen(
                         onClick = { if (!historySyncEnabled) showSyncPassDialog = true else onUploadLocalHistory() }
                     )
                     if (historySyncEnabled) {
+                        if (com.veylco.chatmate.config.AppConfig.isR2Configured) {
+                            HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+                            SettingsRow(
+                                icon = Icons.Filled.CloudUpload,
+                                title = "Archive all to Cloudflare R2 (1 write)",
+                                subtitle = "GZIP + E2EE single-file sync (saves Firestore quota)",
+                                tint = ChatMateColors.Accent,
+                                onClick = onArchiveToR2
+                            )
+                            HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+                            SettingsRow(
+                                icon = Icons.Filled.CloudDownload,
+                                title = "Restore archive from Cloudflare R2",
+                                subtitle = "Download & decrypt Instagram/chat archive in seconds",
+                                tint = Color(0xFF3DDC84),
+                                onClick = onRestoreFromR2
+                            )
+                        }
                         HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
                         SettingsRow(
                             icon = Icons.Filled.CloudUpload,
-                            title = "Upload all local messages to Cloud",
-                            subtitle = "Back up existing & imported messages to Firestore",
+                            title = "Upload local messages to Firestore",
+                            subtitle = "Back up existing & imported messages (uses daily writes)",
                             onClick = onUploadLocalHistory
                         )
                         HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))

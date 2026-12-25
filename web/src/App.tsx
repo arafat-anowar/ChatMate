@@ -29,11 +29,14 @@ import {
 import { BackupMetadata, MyProfile, PartnerPresence, ReplyReference, StoredMessage, SyncCheckItem, SyncDiagnostics } from './types';
 import { getQuotaSnapshot, recordFirestoreDeletes, recordFirestoreReads, recordFirestoreWrites } from './lib/quota';
 import {
+  HISTORY_ARCHIVE_ID,
   HISTORY_CANARY_ID,
   HISTORY_CANARY_TEXT,
   clearHistoryKey,
+  decryptArchiveBytes,
   decryptHistoryPayload,
   deriveHistoryKeyBase64,
+  encryptArchiveBytes,
   encryptHistoryPayload,
   getLastHistorySyncMs,
   getSavedHistoryKeyBase64,
@@ -922,7 +925,7 @@ export const App: React.FC = () => {
       const toPut: StoredMessage[] = [];
       for (const ch of changes) {
         const docId = ch.doc.id;
-        if (docId === HISTORY_CANARY_ID) continue;
+        if (docId === HISTORY_CANARY_ID || docId === HISTORY_ARCHIVE_ID) continue;
         const data = ch.doc.data();
         const updatedAt = Number(data.updatedAt || data.createdAt || 0);
         if (updatedAt > maxUpdated) maxUpdated = updatedAt;
@@ -1021,6 +1024,160 @@ export const App: React.FC = () => {
       console.warn('[ChatMate] History write failed (check Firestore rules):', err);
       return false;
     }
+  }, [uid, historyKey, isDemoMode]);
+
+  const uploadMessagesToR2Archive = useCallback(async (
+    list: StoredMessage[],
+    onProgress?: (label: string) => void
+  ): Promise<{ count: number; bytes: number }> => {
+    if (!uid || !db || !historyKey || isDemoMode) {
+      throw new Error('Enable Cloud History Sync passphrase first.');
+    }
+    if (!isR2Configured()) {
+      throw new Error('Cloudflare R2 is not configured (add VITE_R2_WORKER_URL).');
+    }
+    const pUid = partnerUidFor(uid);
+    const allowedSenders = new Set([uid, pUid].filter(Boolean) as string[]);
+    const items = list
+      .filter((m) => !m.isDeleted && allowedSenders.has(m.senderUid))
+      .sort((a, b) => a.timestamp - b.timestamp);
+    if (items.length === 0) throw new Error('No messages to archive.');
+
+    onProgress?.(`Compressing ${items.length.toLocaleString()} messages…`);
+    const compact = items.map((m) => {
+      const rec: Record<string, unknown> = {
+        id: m.id,
+        s: m.senderUid,
+        ts: m.timestamp,
+        t: m.type,
+      };
+      if (m.text) rec.body = m.text;
+      if (m.fileName) rec.fn = m.fileName;
+      if (m.mimeType) rec.mt = m.mimeType;
+      if (m.sizeBytes) rec.sz = m.sizeBytes;
+      if (m.durationMs) rec.dur = m.durationMs;
+      if (m.replyTo) rec.rt = m.replyTo;
+      return rec;
+    });
+
+    const archiveId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const objectPath = `${uid}/archive_${archiveId}.enc`;
+    const encryptedBytes = await encryptArchiveBytes(JSON.stringify(compact), archiveId, historyKey);
+    if (encryptedBytes.byteLength > 24 * 1024 * 1024) {
+      throw new Error('Archive exceeds 24 MB single-file limit — split into smaller folders.');
+    }
+
+    const token = await auth?.currentUser?.getIdToken(false);
+    if (!token) throw new Error('Auth token unavailable. Sign in again.');
+
+    onProgress?.(`Uploading ${(encryptedBytes.byteLength / 1024 / 1024).toFixed(2)} MB to R2…`);
+    await uploadEncryptedMedia(objectPath, encryptedBytes, token, (frac) => {
+      onProgress?.(`Uploading to R2… ${Math.round(frac * 100)}%`);
+    });
+
+    // Read existing archive list (1 read) and append new archive pointer (1 write)
+    onProgress?.('Updating encrypted archive pointer…');
+    const archRef = doc(db, 'history', HISTORY_ARCHIVE_ID);
+    const existingSnap = await getDoc(archRef);
+    recordFirestoreReads(1);
+    let archives: Array<{ archiveId: string; objectPath: string; count: number; createdAt: number }> = [];
+    if (existingSnap.exists()) {
+      const oldCt = String(existingSnap.data().ciphertext || '');
+      if (oldCt) {
+        try {
+          const parsed = JSON.parse(await decryptHistoryPayload(oldCt, HISTORY_ARCHIVE_ID, historyKey)) as {
+            archives?: typeof archives;
+          };
+          if (Array.isArray(parsed.archives)) archives = parsed.archives;
+        } catch {
+          // Keep fresh list if old pointer was unreadable
+        }
+      }
+    }
+    const now = Date.now();
+    archives.push({ archiveId, objectPath, count: items.length, createdAt: now });
+    if (archives.length > 50) archives = archives.slice(archives.length - 50);
+
+    const ptrCt = await encryptHistoryPayload(JSON.stringify({ archives }), HISTORY_ARCHIVE_ID, historyKey);
+    await setDoc(archRef, {
+      id: HISTORY_ARCHIVE_ID,
+      senderUid: uid,
+      type: 'ARCHIVE',
+      createdAt: now,
+      updatedAt: now,
+      isDeleted: false,
+      ciphertext: ptrCt,
+    });
+    recordFirestoreWrites(1);
+    return { count: items.length, bytes: encryptedBytes.byteLength };
+  }, [uid, historyKey, isDemoMode]);
+
+  const restoreMessagesFromR2Archive = useCallback(async (
+    onProgress?: (label: string) => void
+  ): Promise<number> => {
+    if (!uid || !db || !historyKey || isDemoMode) {
+      throw new Error('Enable Cloud History Sync passphrase first.');
+    }
+    if (!isR2Configured()) {
+      throw new Error('Cloudflare R2 is not configured (add VITE_R2_WORKER_URL).');
+    }
+    onProgress?.('Reading archive index…');
+    const archSnap = await getDoc(doc(db, 'history', HISTORY_ARCHIVE_ID));
+    recordFirestoreReads(1);
+    if (!archSnap.exists()) {
+      throw new Error('No R2 history archive found yet.');
+    }
+    const ct = String(archSnap.data().ciphertext || '');
+    const parsed = JSON.parse(await decryptHistoryPayload(ct, HISTORY_ARCHIVE_ID, historyKey)) as {
+      archives?: Array<{ archiveId: string; objectPath: string; count: number; createdAt: number }>;
+    };
+    const archives = Array.isArray(parsed.archives) ? parsed.archives : [];
+    if (archives.length === 0) throw new Error('R2 history archive list is empty.');
+
+    const token = await auth?.currentUser?.getIdToken(false);
+    if (!token) throw new Error('Auth token unavailable. Sign in again.');
+
+    const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    let totalRestored = 0;
+    for (let idx = 0; idx < archives.length; idx++) {
+      const entry = archives[idx];
+      onProgress?.(`Downloading archive ${idx + 1}/${archives.length} from R2…`);
+      const encBytes = await downloadEncryptedMedia(entry.objectPath, token);
+      onProgress?.(`Decrypting archive ${idx + 1}/${archives.length}…`);
+      const jsonText = await decryptArchiveBytes(encBytes, entry.archiveId, historyKey);
+      const rows = JSON.parse(jsonText) as Array<Record<string, unknown>>;
+      const converted: StoredMessage[] = [];
+      for (const r of rows) {
+        const id = String(r.id || '');
+        const s = String(r.s || '');
+        const ts = Number(r.ts || 0);
+        if (!id || !s || !ts) continue;
+        converted.push({
+          id,
+          senderUid: s,
+          type: (String(r.t || 'TEXT') as StoredMessage['type']),
+          timestamp: ts,
+          status: s === uid ? 'SENT' : 'SEEN',
+          isDeleted: false,
+          expiresAt,
+          text: typeof r.body === 'string' ? r.body : '',
+          fileName: typeof r.fn === 'string' ? r.fn : undefined,
+          mimeType: typeof r.mt === 'string' ? r.mt : undefined,
+          sizeBytes: typeof r.sz === 'number' ? r.sz : undefined,
+          durationMs: typeof r.dur === 'number' ? r.dur : undefined,
+          replyTo: r.rt as ReplyReference | undefined,
+        });
+      }
+      if (converted.length > 0) {
+        // Chunk writes into IndexedDB for smooth memory usage on 100k+ messages
+        for (let k = 0; k < converted.length; k += 2000) {
+          await putMessages(converted.slice(k, k + 2000));
+        }
+        totalRestored += converted.length;
+      }
+    }
+    setMessages(await getAllMessages());
+    return totalRestored;
   }, [uid, historyKey, isDemoMode]);
 
   const uploadMessagesToHistoryBatch = useCallback(async (
@@ -1880,6 +2037,7 @@ export const App: React.FC = () => {
         onRunDiagnostics={runSyncDiagnostics}
         onCleanOldDevices={cleanOldWebDevices}
         historySyncEnabled={Boolean(historyKey)}
+        r2Configured={isR2Configured()}
         onEnableHistorySync={async (pass) => {
           try {
             await enableHistorySyncWithPassphrase(pass);
@@ -1902,6 +2060,23 @@ export const App: React.FC = () => {
             showStatus(e instanceof Error ? e.message : 'Cloud upload failed.', true);
           }
         }}
+        onArchiveToR2={async (onLabel) => {
+          try {
+            const all = await getAllMessages();
+            const res = await uploadMessagesToR2Archive(all, onLabel);
+            showStatus(`Archived ${res.count.toLocaleString()} msgs to Cloudflare R2 (${(res.bytes / 1024 / 1024).toFixed(2)} MB · 1 Firestore write)!`);
+          } catch (e) {
+            showStatus(e instanceof Error ? e.message : 'R2 archive upload failed.', true);
+          }
+        }}
+        onRestoreFromR2={async (onLabel) => {
+          try {
+            const count = await restoreMessagesFromR2Archive(onLabel);
+            showStatus(`Restored ${count.toLocaleString()} encrypted message(s) from Cloudflare R2!`);
+          } catch (e) {
+            showStatus(e instanceof Error ? e.message : 'R2 archive restore failed.', true);
+          }
+        }}
         onParseInstagramFiles={parseInstagramExportFiles}
         onImportInstagramBundle={async (bundle, myIgName, onProgress) => {
           const pUid = partnerUidFor(uid);
@@ -1914,7 +2089,10 @@ export const App: React.FC = () => {
             await putMessages(converted);
             const all = await getAllMessages();
             setMessages(all);
-            if (historyKey) {
+            if (historyKey && isR2Configured()) {
+              const res = await uploadMessagesToR2Archive(converted, (label) => onProgress(0, converted.length, label));
+              showStatus(`Imported ${converted.length.toLocaleString()} Instagram msgs & archived to Cloudflare R2 (${(res.bytes / 1024 / 1024).toFixed(2)} MB · 1 Firestore write)!`);
+            } else if (historyKey) {
               const count = await uploadMessagesToHistoryBatch(converted, onProgress);
               showStatus(`Imported ${converted.length} Instagram message(s) & synced ${count} to Firestore!`);
             } else {
