@@ -97,6 +97,10 @@ fun SettingsScreen(
     checkingDiagnostics: Boolean,
     onRunDiagnostics: () -> Unit,
     onCleanOldDevices: () -> Unit,
+    historySyncEnabled: Boolean,
+    onEnableHistorySync: (String) -> Unit,
+    onDisableHistorySync: () -> Unit,
+    onUploadLocalHistory: () -> Unit,
     onBack: () -> Unit,
     onPickProfilePhoto: () -> Unit,
     onRemoveProfilePhoto: () -> Unit,
@@ -121,6 +125,7 @@ fun SettingsScreen(
     var showPinDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
+    var showSyncPassDialog by remember { mutableStateOf(false) }
     var activeTab by remember { mutableStateOf("All") }
 
     BackHandler(onBack = onBack)
@@ -565,6 +570,41 @@ fun SettingsScreen(
             }
             }
 
+            // Cloud History Sync (Option B)
+            if (activeTab == "All" || activeTab == "Backup") {
+                SectionHeader("CLOUD HISTORY SYNC (OPTION B · E2EE)")
+                SectionCard {
+                    SettingsRow(
+                        icon = Icons.Filled.Security,
+                        title = if (historySyncEnabled) "Cloud Sync Active" else "Enable Cloud History Sync",
+                        subtitle = if (historySyncEnabled) {
+                            "Every text message syncs permanently in Firestore (E2EE)"
+                        } else {
+                            "Use the same passphrase on Android & Web (~10–13 lakh msgs free)"
+                        },
+                        tint = if (historySyncEnabled) Color(0xFF3DDC84) else ChatMateColors.Accent,
+                        onClick = { if (!historySyncEnabled) showSyncPassDialog = true else onUploadLocalHistory() }
+                    )
+                    if (historySyncEnabled) {
+                        HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsRow(
+                            icon = Icons.Filled.CloudUpload,
+                            title = "Upload all local messages to Cloud",
+                            subtitle = "Back up existing & imported messages to Firestore",
+                            onClick = onUploadLocalHistory
+                        )
+                        HorizontalDivider(color = ChatMateColors.BorderSubtle, modifier = Modifier.padding(horizontal = 16.dp))
+                        SettingsRow(
+                            icon = Icons.Filled.Close,
+                            title = "Disable Cloud Sync on this phone",
+                            subtitle = "Local chats stay safe on device",
+                            tint = ChatMateColors.TextHint,
+                            onClick = onDisableHistorySync
+                        )
+                    }
+                }
+            }
+
             // Encrypted Google Drive Backup Card
             if (activeTab == "All" || activeTab == "Backup") {
             SectionHeader("GOOGLE DRIVE ENCRYPTED BACKUP")
@@ -646,6 +686,46 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
         }
+    }
+
+    if (showSyncPassDialog) {
+        var pass by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSyncPassDialog = false },
+            containerColor = ChatMateColors.Surface,
+            title = { Text("Shared Sync Passphrase", color = ChatMateColors.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Enter a passphrase (min 6 chars). Use this exact same passphrase on Android & Web to sync your entire encrypted history.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ChatMateColors.TextHint
+                    )
+                    DarkTextField(
+                        value = pass,
+                        onValueChange = { pass = it },
+                        label = "Sync passphrase",
+                        isPassword = true
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = pass.length >= 6,
+                    onClick = {
+                        showSyncPassDialog = false
+                        onEnableHistorySync(pass)
+                    }
+                ) {
+                    Text("Enable", color = ChatMateColors.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSyncPassDialog = false }) {
+                    Text("Cancel", color = ChatMateColors.TextHint)
+                }
+            }
+        )
     }
 
     if (showNameDialog) {

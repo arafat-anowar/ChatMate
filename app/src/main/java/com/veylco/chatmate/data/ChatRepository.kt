@@ -31,6 +31,7 @@ import com.veylco.chatmate.media.PreparedMedia
 import com.veylco.chatmate.security.CryptoManager
 import com.veylco.chatmate.security.EcdhBridgeCrypto
 import com.veylco.chatmate.security.EncryptedMediaStore
+import com.veylco.chatmate.security.HistoryCrypto
 import com.veylco.chatmate.service.NotificationHelper
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -61,6 +62,7 @@ data class PartnerPresence(
     val typing: Boolean = false,
     val publicKeyBase64: String? = null,
     val webEcdhPublicKeyBase64: String? = null,
+    val webDevices: List<Pair<String, String>> = emptyList(),
     val displayName: String? = null,
     val photoBase64: String? = null
 )
@@ -96,6 +98,10 @@ class ChatRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = context.getSharedPreferences("chatmate_meta", Context.MODE_PRIVATE)
     private val ecdhBridge = EcdhBridgeCrypto(context, cryptoManager)
+    val historyCrypto = HistoryCrypto(context, cryptoManager)
+
+    private val _historySyncEnabled = MutableStateFlow(historyCrypto.hasKey())
+    val historySyncEnabled: StateFlow<Boolean> = _historySyncEnabled.asStateFlow()
 
     val isFirebaseInitialized: Boolean
         get() = runCatching { FirebaseApp.getApps(context).isNotEmpty() }.getOrDefault(false)
@@ -130,6 +136,8 @@ class ChatRepository(
     private var lastOnlineWritten: Boolean? = null
     private var lastTypingWriteAtMs: Long = 0L
     private var lastTypingWritten: Boolean = false
+    private var cachedOwnWebDevices: List<Pair<String, String>> = emptyList()
+    private var partnerDocLoadedOnce: Boolean = false
 
     fun clearLastSendError() {
         _lastSendError.value = null
@@ -315,6 +323,11 @@ class ChatRepository(
 
         val q = quotaTracker.snapshot.value
         items += SyncCheckItem(
+            label = "Cloud History Sync",
+            state = if (historyCrypto.hasKey()) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = if (historyCrypto.hasKey()) "Active (Option B · E2EE)" else "Off — enable in Settings → Backup"
+        )
+        items += SyncCheckItem(
             label = if (q.isWarning) "Firestore Quota WARNING (≥70%)" else "Firestore Quota (Today)",
             state = if (q.isWarning) SyncCheckState.ERROR else SyncCheckState.OK,
             detail = q.summaryLine
@@ -326,6 +339,7 @@ class ChatRepository(
     private var relayListener: ListenerRegistration? = null
     private var eventsListener: ListenerRegistration? = null
     private var partnerListener: ListenerRegistration? = null
+    private var historyListener: ListenerRegistration? = null
     private val inFlightRelayIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val inFlightEventIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val processedEventIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -561,10 +575,12 @@ class ChatRepository(
         // Fetch own profile fields from Firestore (in case user updated name/photo on reinstall)
         runCatching {
             val snap = db.collection("users").document(uid).get().await()
+            quotaTracker.recordReads(1)
             val remoteName = snap.getString("displayName")?.takeIf { it.isNotBlank() }
             val remotePhoto = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
             if (remoteName != null) prefs.edit().putString(KEY_MY_NAME, remoteName).apply()
             if (remotePhoto != null) prefs.edit().putString(KEY_MY_PHOTO, remotePhoto).apply()
+            cachedOwnWebDevices = extractActiveWebDevices(snap.get("webDevices") as? Map<*, *>)
             _myProfile.value = loadCachedMyProfile()
         }
         startListeners(uid)
@@ -857,6 +873,24 @@ class ChatRepository(
         )
         runCatching { db.collection("events").document(eventId).set(eventData).await() }
         fanOutSelfSyncEventToOwnWebDevices(myUid, messageId, "DELETE")
+
+        if (historyCrypto.hasKey()) {
+            runCatching {
+                val delCt = historyCrypto.encrypt("{}", messageId)
+                db.collection("history").document(messageId).set(
+                    mapOf(
+                        "id" to messageId,
+                        "senderUid" to myUid,
+                        "type" to "TEXT",
+                        "createdAt" to entity.timestamp,
+                        "updatedAt" to now,
+                        "isDeleted" to true,
+                        "ciphertext" to delCt
+                    )
+                ).await()
+                quotaTracker.recordWrites(1)
+            }
+        }
     }
 
     /** Mark incoming delivered messages as SEEN in ONE batched Firestore write per open. */
@@ -941,22 +975,25 @@ class ChatRepository(
                         val rawTyping = snap.getBoolean("typing") ?: false
                         val typingAt = snap.getLong("typingAt") ?: 0L
                         val now = System.currentTimeMillis()
-                        val isFreshTyping = rawTyping && (typingAt == 0L || (now - typingAt) < 12_000L)
+                        val isFreshTyping = rawTyping && (typingAt == 0L || (now - typingAt) < 9_000L)
 
                         typingExpiryJob?.cancel()
                         if (isFreshTyping) {
                             typingExpiryJob = scope.launch {
-                                kotlinx.coroutines.delay(10_000L)
+                                kotlinx.coroutines.delay(8_000L)
                                 _partnerPresence.value = _partnerPresence.value.copy(typing = false)
                             }
                         }
 
+                        partnerDocLoadedOnce = true
+                        quotaTracker.recordReads(1)
                         _partnerPresence.value = PartnerPresence(
                             online = snap.getBoolean("online") ?: false,
                             lastSeen = snap.getLong("lastSeen") ?: 0L,
                             typing = isFreshTyping,
                             publicKeyBase64 = pubKey ?: prefs.getString(KEY_PARTNER_PUBKEY, null),
                             webEcdhPublicKeyBase64 = snap.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() },
+                            webDevices = extractActiveWebDevices(snap.get("webDevices") as? Map<*, *>),
                             displayName = snap.getString("displayName")?.takeIf { it.isNotBlank() },
                             photoBase64 = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
                         )
@@ -991,6 +1028,159 @@ class ChatRepository(
                     scope.launch { handleIncomingEventDoc(doc.id, data) }
                 }
             }
+        startHistoryListener(myUid)
+    }
+
+    suspend fun enableHistorySync(passphrase: String): Result<Int> = runCatching {
+        val myUid = _currentUid.value ?: error("Not signed in.")
+        val partnerUid = AppConfig.partnerUidFor(myUid) ?: error("Partner UID not configured.")
+        val db = firestore ?: error("Firebase is not initialized.")
+        val derived = historyCrypto.deriveKeyBytesOnly(passphrase, myUid, partnerUid)
+        val metaRef = db.collection("history").document(HistoryCrypto.CANARY_ID)
+        val metaSnap = metaRef.get().await()
+        quotaTracker.recordReads(1)
+        if (metaSnap.exists()) {
+            val ct = metaSnap.getString("ciphertext").orEmpty()
+            val plain = runCatching {
+                historyCrypto.decrypt(ct, HistoryCrypto.CANARY_ID, derived)
+            }.getOrNull()
+            require(plain == HistoryCrypto.CANARY_TEXT) {
+                "Wrong Sync Passphrase — does not match existing cloud history."
+            }
+        } else {
+            val ct = historyCrypto.encrypt(HistoryCrypto.CANARY_TEXT, HistoryCrypto.CANARY_ID, derived)
+            val now = System.currentTimeMillis()
+            metaRef.set(
+                mapOf(
+                    "id" to HistoryCrypto.CANARY_ID,
+                    "senderUid" to myUid,
+                    "type" to "META",
+                    "createdAt" to now,
+                    "updatedAt" to now,
+                    "isDeleted" to false,
+                    "ciphertext" to ct
+                )
+            ).await()
+            quotaTracker.recordWrites(1)
+        }
+        historyCrypto.persistDerivedKey(derived)
+        historyCrypto.resetLastSyncMs()
+        _historySyncEnabled.value = true
+        startHistoryListener(myUid)
+        0
+    }
+
+    fun disableHistorySync() {
+        historyListener?.remove()
+        historyListener = null
+        historyCrypto.clearKey()
+        _historySyncEnabled.value = false
+    }
+
+    suspend fun uploadLocalHistoryToCloud(onProgress: (done: Int, total: Int) -> Unit): Result<Int> = runCatching {
+        val db = firestore ?: error("Firebase is not initialized.")
+        require(historyCrypto.hasKey()) { "Enable Cloud History Sync passphrase first." }
+        val all = messageDao.getAllOrdered().filter { !it.isDeleted }
+        val total = all.size
+        var uploaded = 0
+        val chunkSize = 400
+        for (start in 0 until total step chunkSize) {
+            val end = minOf(start + chunkSize, total)
+            val batch = db.batch()
+            val now = System.currentTimeMillis()
+            for (i in start until end) {
+                val entity = all[i]
+                val payload = runCatching {
+                    MessagePayload.fromJsonString(cryptoManager.decryptLocal(entity.encryptedPayload, entity.id))
+                }.getOrNull() ?: continue
+                // Omit large inline thumbnails from Firestore history to stay ~700B-1KB/msg (10-13 lakh free!)
+                val leanPayload = payload.copy(thumbnailBase64 = null, mediaKeyBase64 = null, mediaObjectPath = null)
+                val ct = historyCrypto.encrypt(leanPayload.toJsonString(), entity.id)
+                val ref = db.collection("history").document(entity.id)
+                batch.set(
+                    ref,
+                    mapOf(
+                        "id" to entity.id,
+                        "senderUid" to entity.senderUid,
+                        "type" to entity.type,
+                        "createdAt" to entity.timestamp,
+                        "updatedAt" to now,
+                        "isDeleted" to false,
+                        "ciphertext" to ct
+                    )
+                )
+            }
+            batch.commit().await()
+            quotaTracker.recordWrites(end - start)
+            uploaded = end
+            onProgress(uploaded, total)
+        }
+        uploaded
+    }
+
+    private fun startHistoryListener(myUid: String) {
+        historyListener?.remove()
+        historyListener = null
+        if (!historyCrypto.hasKey()) return
+        val db = firestore ?: return
+        val lastSync = historyCrypto.getLastSyncMs()
+        val query = if (lastSync > 0L) {
+            db.collection("history").whereGreaterThan("updatedAt", lastSync)
+        } else {
+            db.collection("history")
+        }
+        historyListener = query.addSnapshotListener { snap, _ ->
+            val changes = snap?.documentChanges?.filter {
+                it.type == com.google.firebase.firestore.DocumentChange.Type.ADDED ||
+                    it.type == com.google.firebase.firestore.DocumentChange.Type.MODIFIED
+            }.orEmpty()
+            if (changes.isEmpty()) return@addSnapshotListener
+            quotaTracker.recordReads(changes.size)
+            scope.launch {
+                var maxUpdated = lastSync
+                val toInsert = ArrayList<MessageEntity>(changes.size)
+                for (ch in changes) {
+                    val doc = ch.document
+                    val docId = doc.id
+                    if (docId == HistoryCrypto.CANARY_ID) continue
+                    val updatedAt = doc.getLong("updatedAt") ?: doc.getLong("createdAt") ?: 0L
+                    if (updatedAt > maxUpdated) maxUpdated = updatedAt
+                    val isDeleted = doc.getBoolean("isDeleted") ?: false
+                    if (isDeleted) {
+                        val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), docId)
+                        messageDao.markDeleted(docId, empty)
+                        continue
+                    }
+                    val ct = doc.getString("ciphertext").orEmpty()
+                    if (ct.isBlank()) continue
+                    val payload = runCatching {
+                        MessagePayload.fromJsonString(historyCrypto.decrypt(ct, docId))
+                    }.getOrNull() ?: continue
+                    val senderUid = doc.getString("senderUid").orEmpty()
+                    val createdAt = doc.getLong("createdAt") ?: updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    toInsert.add(
+                        MessageEntity(
+                            id = docId,
+                            senderUid = senderUid,
+                            type = payload.type.name,
+                            timestamp = createdAt,
+                            status = if (senderUid == myUid) MessageStatus.SENT.name else MessageStatus.SEEN.name,
+                            uploadProgress = 1f,
+                            isDeleted = false,
+                            expiresAt = createdAt + AppConfig.RELAY_EXPIRY_MILLIS,
+                            mediaObjectPath = null,
+                            encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), docId)
+                        )
+                    )
+                }
+                if (toInsert.isNotEmpty()) {
+                    messageDao.insertAllIgnore(toInsert)
+                }
+                if (maxUpdated > lastSync) {
+                    historyCrypto.setLastSyncMs(maxUpdated)
+                }
+            }
+        }
     }
 
     fun stopListeners() {
@@ -1000,6 +1190,8 @@ class ChatRepository(
         eventsListener = null
         partnerListener?.remove()
         partnerListener = null
+        historyListener?.remove()
+        historyListener = null
     }
 
     private suspend fun attemptRelaySend(entity: MessageEntity, payload: MessagePayload) {
@@ -1022,19 +1214,23 @@ class ChatRepository(
         }
         _isOnline.value = true
 
-        val partnerSnap = runCatching {
-            db.collection("users").document(partnerUid).get().await().also {
-                quotaTracker.recordReads(1)
-            }
-        }.onFailure { err ->
-            Log.w(TAG, "Failed to fetch partner doc: ${err.message}")
-        }.getOrNull()
+        // Use cached partner presence from our live listener (0 extra Firestore .get() reads per message!)
+        val cachedPartner = _partnerPresence.value
+        val partnerSnap = if (!partnerDocLoadedOnce || (cachedPartner.publicKeyBase64.isNullOrBlank() && cachedPartner.webDevices.isEmpty() && cachedPartner.webEcdhPublicKeyBase64.isNullOrBlank())) {
+            runCatching {
+                db.collection("users").document(partnerUid).get().await().also {
+                    quotaTracker.recordReads(1)
+                    partnerDocLoadedOnce = true
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to fetch partner doc: ${err.message}")
+            }.getOrNull()
+        } else null
 
-        // Always prefer fresh partner publicKey from Firestore so key rotation/reinstall never breaks sends
         val partnerPubKey = partnerSnap?.getString("publicKey")?.takeIf { it.isNotBlank() }?.also {
             prefs.edit().putString(KEY_PARTNER_PUBKEY, it).apply()
         }
-            ?: _partnerPresence.value.publicKeyBase64
+            ?: cachedPartner.publicKeyBase64
             ?: prefs.getString(KEY_PARTNER_PUBKEY, null)
 
         // Only require Firebase ID token upfront when uploading media to Supabase Storage.
@@ -1109,17 +1305,10 @@ class ChatRepository(
             Log.w(TAG, "Partner Android publicKey missing; trying Web mirror.")
         }
 
-        // 2b. Mirror an ECDH-encrypted copy to every active partner Web browser (Phone Web + PC Web).
-        val webDevicesRaw = partnerSnap?.get("webDevices") as? Map<*, *>
-        val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
-        val targets = webDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
-            val devId = devIdAny as? String ?: return@mapNotNull null
-            val info = infoAny as? Map<*, *> ?: return@mapNotNull null
-            val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
-            if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
-            Triple(devId, pub, updatedAt)
-        }?.sortedByDescending { it.third }?.take(2)?.map { it.first to it.second }.orEmpty()
+        // 2b. Mirror an ECDH-encrypted copy to active partner Web browsers (uses cached devices — 0 extra reads!)
+        val targets = cachedPartner.webDevices.ifEmpty {
+            extractActiveWebDevices(partnerSnap?.get("webDevices") as? Map<*, *>)
+        }
 
         if (targets.isNotEmpty()) {
             targets.forEach { (devId, pubKey) ->
@@ -1154,7 +1343,8 @@ class ChatRepository(
                 }
             }
         } else {
-            val fallbackWebKey = partnerSnap?.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() }
+            val fallbackWebKey = cachedPartner.webEcdhPublicKeyBase64
+                ?: partnerSnap?.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() }
             if (fallbackWebKey != null) {
                 val webSend = runCatching {
                     val webCipher = ecdhBridge.encrypt(
@@ -1195,44 +1385,58 @@ class ChatRepository(
         _lastSendError.value = null
         messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
 
-        // 2c. Best-effort E2EE self-sync copy to my own active Web browsers (Phone Web / PC Web).
-        runCatching {
-            val mySnap = db.collection("users").document(myUid).get().await()
-            val myWebDevicesRaw = mySnap.get("webDevices") as? Map<*, *>
-            val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
-            val ownTargets = myWebDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
-                val devId = devIdAny as? String ?: return@mapNotNull null
-                val info = infoAny as? Map<*, *> ?: return@mapNotNull null
-                val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
-                if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
-                Triple(devId, pub, updatedAt)
-            }?.sortedByDescending { it.third }?.take(2)?.map { it.first to it.second }.orEmpty()
-
-            ownTargets.forEach { (devId, pubKey) ->
-                runCatching {
-                    val selfCipher = ecdhBridge.encrypt(
-                        plaintextJson = payload.toJsonString(),
-                        peerPublicKeySpkiBase64 = pubKey,
-                        messageId = entity.id
-                    )
-                    val selfRelayDoc = hashMapOf(
+        // Option B: write 1 lean E2EE copy to permanent `history/{id}` so all devices stay synced forever
+        if (historyCrypto.hasKey()) {
+            runCatching {
+                val leanPayload = payload.copy(thumbnailBase64 = null, mediaKeyBase64 = null, mediaObjectPath = null)
+                val ct = historyCrypto.encrypt(leanPayload.toJsonString(), entity.id)
+                db.collection("history").document(entity.id).set(
+                    mapOf(
                         "id" to entity.id,
                         "senderUid" to myUid,
-                        "recipientUid" to myUid,
                         "type" to payload.type.name,
-                        "encVersion" to "ecdh-v1",
-                        "isSelfSync" to true,
-                        "targetPlatform" to "web",
-                        "targetDeviceId" to devId,
-                        "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
-                        "ciphertext" to selfCipher,
-                        "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
                         "createdAt" to entity.timestamp,
-                        "expiresAt" to entity.expiresAt
+                        "updatedAt" to System.currentTimeMillis(),
+                        "isDeleted" to false,
+                        "ciphertext" to ct
                     )
-                    db.collection("relay").document("${entity.id}_self_w_$devId").set(selfRelayDoc).await()
-                    quotaTracker.recordWrites(1)
+                ).await()
+                quotaTracker.recordWrites(1)
+            }.onFailure { err ->
+                Log.w(TAG, "History write failed: ${err.message}")
+            }
+        }
+
+        // 2c. Only fan out relay self-sync copies when Option B Cloud History is NOT enabled
+        // (when Cloud History IS enabled, `history/{id}` already syncs ALL devices in 1 write!)
+        if (!historyCrypto.hasKey()) {
+            runCatching {
+                val ownTargets = cachedOwnWebDevices
+                ownTargets.forEach { (devId, pubKey) ->
+                    runCatching {
+                        val selfCipher = ecdhBridge.encrypt(
+                            plaintextJson = payload.toJsonString(),
+                            peerPublicKeySpkiBase64 = pubKey,
+                            messageId = entity.id
+                        )
+                        val selfRelayDoc = hashMapOf(
+                            "id" to entity.id,
+                            "senderUid" to myUid,
+                            "recipientUid" to myUid,
+                            "type" to payload.type.name,
+                            "encVersion" to "ecdh-v1",
+                            "isSelfSync" to true,
+                            "targetPlatform" to "web",
+                            "targetDeviceId" to devId,
+                            "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
+                            "ciphertext" to selfCipher,
+                            "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
+                            "createdAt" to entity.timestamp,
+                            "expiresAt" to entity.expiresAt
+                        )
+                        db.collection("relay").document("${entity.id}_self_w_$devId").set(selfRelayDoc).await()
+                        quotaTracker.recordWrites(1)
+                    }
                 }
             }
         }
@@ -1323,6 +1527,12 @@ class ChatRepository(
             )
             messageDao.insertIgnore(entity)
 
+            // Immediately clear typing indicator when a real message arrives (saves typing:false write/read!)
+            if (!isSelfSync) {
+                typingExpiryJob?.cancel()
+                _partnerPresence.value = _partnerPresence.value.copy(typing = false)
+            }
+
             // Acknowledge receipt and delete temporary relay document from Firestore.
             runCatching {
                 db.collection("relay").document(docId).delete().await()
@@ -1387,7 +1597,8 @@ class ChatRepository(
                 }
             }
 
-            if (!isSelfSyncEvent && eventType in listOf("DELIVERED", "SEEN", "DELETE")) {
+            // Only fan out DELETE events when Option B is off (avoid massive DELIVERED/SEEN write+read amplification!)
+            if (!isSelfSyncEvent && eventType == "DELETE" && !historyCrypto.hasKey()) {
                 targetIds.forEach { messageId ->
                     fanOutSelfSyncEventToOwnWebDevices(myUid, messageId, eventType)
                 }
@@ -1409,41 +1620,43 @@ class ChatRepository(
         eventType: String
     ) {
         val db = firestore ?: return
-        runCatching {
-            val mySnap = db.collection("users").document(myUid).get().await()
-            val myWebDevicesRaw = mySnap.get("webDevices") as? Map<*, *> ?: return
-            val now = System.currentTimeMillis()
-            val cutoff = now - 7L * 24L * 60L * 60L * 1000L
-            val ownWebIds = myWebDevicesRaw.entries.mapNotNull { (devIdAny, infoAny) ->
-                val devId = devIdAny as? String ?: return@mapNotNull null
-                val info = infoAny as? Map<*, *> ?: return@mapNotNull null
-                val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
-                if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
-                devId to updatedAt
-            }.sortedByDescending { it.second }.take(2).map { it.first }
-
-            ownWebIds.forEach { devId ->
-                runCatching {
-                    val selfEventId = UUID.randomUUID().toString()
-                    db.collection("events").document(selfEventId).set(
-                        mapOf(
-                            "id" to selfEventId,
-                            "senderUid" to myUid,
-                            "recipientUid" to myUid,
-                            "messageId" to messageId,
-                            "eventType" to eventType,
-                            "isSelfSync" to true,
-                            "targetPlatform" to "web",
-                            "targetDeviceId" to devId,
-                            "mediaObjectPath" to "",
-                            "createdAt" to now,
-                            "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
-                        )
-                    ).await()
-                }
+        val ownWebIds = cachedOwnWebDevices.map { it.first }
+        if (ownWebIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        ownWebIds.forEach { devId ->
+            runCatching {
+                val selfEventId = UUID.randomUUID().toString()
+                db.collection("events").document(selfEventId).set(
+                    mapOf(
+                        "id" to selfEventId,
+                        "senderUid" to myUid,
+                        "recipientUid" to myUid,
+                        "messageId" to messageId,
+                        "eventType" to eventType,
+                        "isSelfSync" to true,
+                        "targetPlatform" to "web",
+                        "targetDeviceId" to devId,
+                        "mediaObjectPath" to "",
+                        "createdAt" to now,
+                        "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
+                    )
+                ).await()
+                quotaTracker.recordWrites(1)
             }
         }
+    }
+
+    private fun extractActiveWebDevices(raw: Map<*, *>?): List<Pair<String, String>> {
+        if (raw == null) return emptyList()
+        val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+        return raw.entries.mapNotNull { (devIdAny, infoAny) ->
+            val devId = devIdAny as? String ?: return@mapNotNull null
+            val info = infoAny as? Map<*, *> ?: return@mapNotNull null
+            val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+            if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
+            Triple(devId, pub, updatedAt)
+        }.sortedByDescending { it.third }.take(2).map { it.first to it.second }
     }
 
     private fun checkNetworkConnected(): Boolean {
@@ -1459,7 +1672,7 @@ class ChatRepository(
         private const val KEY_PARTNER_PUBKEY = "partner_pubkey_b64"
         private const val KEY_MY_NAME = "my_display_name"
         private const val KEY_MY_PHOTO = "my_photo_b64"
-        private const val TYPING_THROTTLE_MS = 3_000L
-        private const val ONLINE_THROTTLE_MS = 60_000L
+        private const val TYPING_THROTTLE_MS = 8_000L
+        private const val ONLINE_THROTTLE_MS = 300_000L // 5 min
     }
 }

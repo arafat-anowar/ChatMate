@@ -8,7 +8,7 @@ import {
   updatePassword,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { auth, db } from './lib/firebase';
 import { isAllowedUser, isUidAllowlistConfigured, myFallbackNameFor, partnerNameFor, partnerUidFor } from './config';
 import { clearAllMessages, getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
@@ -127,7 +127,7 @@ export const App: React.FC = () => {
     if (!db) return;
     const now = Date.now();
     const stateChanged = lastOnlineValRef.current !== online;
-    const cooledDown = now - lastOnlineSentRef.current >= 60_000;
+    const cooledDown = now - lastOnlineSentRef.current >= 300_000; // 5 min
     if (!stateChanged && !cooledDown) return;
     lastOnlineValRef.current = online;
     lastOnlineSentRef.current = now;
@@ -153,7 +153,7 @@ export const App: React.FC = () => {
   const setTypingOnly = useCallback(async (currentUid: string, typing: boolean) => {
     if (!db) return;
     const now = Date.now();
-    if (typing && typingActiveRef.current && now - lastTypingSentRef.current < 3_000) return;
+    if (typing && typingActiveRef.current && now - lastTypingSentRef.current < 8_000) return;
     if (!typing && !typingActiveRef.current) return;
     typingActiveRef.current = typing;
     lastTypingSentRef.current = now;
@@ -431,7 +431,7 @@ export const App: React.FC = () => {
           const data = snap.data();
           const rawTyping = Boolean(data.typing);
           const typingAt = Number(data.typingAt || 0);
-          const freshTyping = rawTyping && (typingAt === 0 || Date.now() - typingAt < 12_000);
+          const freshTyping = rawTyping && (typingAt === 0 || Date.now() - typingAt < 9_000);
 
           if (partnerTypingClearTimerRef.current) {
             window.clearTimeout(partnerTypingClearTimerRef.current);
@@ -439,7 +439,7 @@ export const App: React.FC = () => {
           if (freshTyping) {
             partnerTypingClearTimerRef.current = window.setTimeout(() => {
               setPartnerPresence((prev) => ({ ...prev, typing: false }));
-            }, 10_000);
+            }, 8_000);
           }
 
           setPartnerPresence({
@@ -556,6 +556,10 @@ export const App: React.FC = () => {
           });
 
           // Delete temporary relay doc and acknowledge delivery (skip ack for self-sync echo copies)
+          if (!isSelfSync) {
+            if (partnerTypingClearTimerRef.current) window.clearTimeout(partnerTypingClearTimerRef.current);
+            setPartnerPresence((prev) => (prev.typing ? { ...prev, typing: false } : prev));
+          }
           await deleteDoc(doc(firestoreDb, 'relay', docSnap.id)).catch(() => undefined);
           if (!isSelfSync) {
             const eventId = crypto.randomUUID();
@@ -625,7 +629,8 @@ export const App: React.FC = () => {
             );
           }
 
-          if (!isSelfSyncEvent && (eventType === 'DELIVERED' || eventType === 'SEEN' || eventType === 'DELETE')) {
+          // Only fan out DELETE when Option B is off (eliminates massive DELIVERED/SEEN read+write storms!)
+          if (!isSelfSyncEvent && eventType === 'DELETE' && !historyKey) {
             for (const mid of targetIds) void fanOutSelfSyncEvent(mid, eventType);
           }
 
@@ -680,11 +685,12 @@ export const App: React.FC = () => {
     if (typingIdleTimerRef.current) window.clearTimeout(typingIdleTimerRef.current);
     if (text.trim()) {
       void setTypingOnly(uid, true);
+      // Do NOT send a separate typing:false write — receiver auto-expires in 8s or clears on incoming message!
       typingIdleTimerRef.current = window.setTimeout(() => {
-        void setTypingOnly(uid, false);
-      }, 3500);
-    } else if (typingActiveRef.current) {
-      void setTypingOnly(uid, false);
+        typingActiveRef.current = false;
+      }, 7_000);
+    } else {
+      typingActiveRef.current = false;
     }
   };
 
@@ -820,6 +826,9 @@ export const App: React.FC = () => {
       const sentCount = results.filter((r) => r.status === 'fulfilled').length;
       if (sentCount > 0) recordFirestoreWrites(sentCount);
       if (succeeded) {
+      // Only fan out relay self-sync copies when Option B Cloud History is NOT enabled
+      // (when Cloud History IS enabled, `history/{id}` already syncs ALL devices in 1 write!)
+      if (historyKey) return { ok: true };
       // Best-effort E2EE self-sync to our own other active devices (never blocks partner delivery)
       const myDeviceId = getWebDeviceId();
       const selfWrites: Promise<unknown>[] = [];
@@ -1088,10 +1097,7 @@ export const App: React.FC = () => {
     saveHistoryKeyBase64(derived);
     resetLastHistorySyncMs();
     setHistoryKey(derived);
-    // Quick trigger read to pull existing cloud messages count
-    const snap = await getDocs(collection(db, 'history'));
-    recordFirestoreReads(snap.size);
-    showStatus(`Cloud History Sync enabled! Syncing ${Math.max(0, snap.size - 1)} encrypted message(s)…`);
+    showStatus('Cloud History Sync enabled! Syncing encrypted messages in the background…');
   }, [uid]);
 
   const handleSendMedia = async (media: PreparedWebMedia, replyTo?: ReplyReference) => {
@@ -1214,7 +1220,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    setTypingOnly(uid, false);
+    typingActiveRef.current = false;
     const msg: StoredMessage = {
       id: logicalId,
       senderUid: uid,

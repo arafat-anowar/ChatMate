@@ -159,6 +159,7 @@ class MainActivity : FragmentActivity() {
                 val settingsState by viewModel.settingsState.collectAsState()
                 val syncDiagnostics by viewModel.syncDiagnostics.collectAsState()
                 val checkingDiagnostics by viewModel.checkingDiagnostics.collectAsState()
+                val historySyncEnabled by viewModel.historySyncEnabled.collectAsState()
                 val myProfile by viewModel.myProfile.collectAsState()
                 val loginState by viewModel.loginState.collectAsState()
                 val chatState by viewModel.chatState.collectAsState()
@@ -199,6 +200,10 @@ class MainActivity : FragmentActivity() {
                             checkingDiagnostics = checkingDiagnostics,
                             onRunDiagnostics = viewModel::runSyncDiagnostics,
                             onCleanOldDevices = viewModel::cleanOldWebDevices,
+                            historySyncEnabled = historySyncEnabled,
+                            onEnableHistorySync = viewModel::enableHistorySync,
+                            onDisableHistorySync = viewModel::disableHistorySync,
+                            onUploadLocalHistory = viewModel::uploadLocalHistoryToCloud,
                             onBack = viewModel::closeSettings,
                             onPickProfilePhoto = ::onProfilePhotoRequested,
                             onRemoveProfilePhoto = viewModel::removeProfilePhoto,

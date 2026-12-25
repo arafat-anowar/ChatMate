@@ -51,20 +51,27 @@ class AppUpdateManager(private val context: Context) {
     private var notifiedVersionCode: Int = 0
     private var dismissedVersionCode: Int = 0
 
+    private var lastCheckedAtMs: Long = 0L
+
     fun startListening() {
-        stopListening()
         val hasFirebase = runCatching { FirebaseApp.getApps(appContext).isNotEmpty() }.getOrDefault(false)
         if (!hasFirebase) return
         val uid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
         if (uid.isNullOrBlank() || !AppConfig.isAllowedUser(uid)) return
 
-        listener = Firebase.firestore
+        // Use a one-shot .get() with 15-min cooldown instead of a permanent snapshot listener (saves free-tier reads)
+        val now = System.currentTimeMillis()
+        if ((now - lastCheckedAtMs) < CHECK_COOLDOWN_MS) return
+        lastCheckedAtMs = now
+
+        Firebase.firestore
             .collection("appConfig")
             .document("update")
-            .addSnapshotListener { snap, _ ->
+            .get()
+            .addOnSuccessListener { snap ->
                 if (snap == null || !snap.exists()) {
                     _availableUpdate.value = null
-                    return@addSnapshotListener
+                    return@addOnSuccessListener
                 }
                 val latestCode = (snap.getLong("latestVersionCode") ?: 0L).toInt()
                 val latestName = snap.getString("latestVersionName").orEmpty().ifBlank { "v$latestCode" }
@@ -157,5 +164,9 @@ class AppUpdateManager(private val context: Context) {
             }
             runCatching { activityContext.startActivity(browserIntent) }
         }
+    }
+
+    companion object {
+        private const val CHECK_COOLDOWN_MS = 15L * 60L * 1000L // 15 minutes
     }
 }

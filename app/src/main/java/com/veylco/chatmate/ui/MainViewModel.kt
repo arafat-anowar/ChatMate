@@ -90,6 +90,7 @@ class MainViewModel(
     val partnerPresence: StateFlow<PartnerPresence> = repository.partnerPresence
     val myProfile: StateFlow<MyProfile> = repository.myProfile
     val securitySettings: StateFlow<SecuritySettings> = securityPreferences.settings
+    val historySyncEnabled: StateFlow<Boolean> = repository.historySyncEnabled
 
     private val _isSettingsOpen = MutableStateFlow(false)
     val isSettingsOpen: StateFlow<Boolean> = _isSettingsOpen.asStateFlow()
@@ -118,6 +119,47 @@ class MainViewModel(
             } finally {
                 _checkingDiagnostics.value = false
             }
+        }
+    }
+
+    fun enableHistorySync(passphrase: String) {
+        viewModelScope.launch {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Verifying Sync Passphrase…")
+            val result = repository.enableHistorySync(passphrase)
+            _settingsState.value = if (result.isSuccess) {
+                val count = result.getOrDefault(0)
+                SettingsUiState(statusMessage = "Cloud History Sync enabled! Syncing $count encrypted message(s).")
+            } else {
+                SettingsUiState(
+                    statusMessage = result.exceptionOrNull()?.message ?: "Failed to enable Cloud Sync.",
+                    isError = true
+                )
+            }
+            runSyncDiagnostics()
+        }
+    }
+
+    fun disableHistorySync() {
+        repository.disableHistorySync()
+        _settingsState.value = SettingsUiState(statusMessage = "Cloud History Sync disabled (local chats kept).")
+        runSyncDiagnostics()
+    }
+
+    fun uploadLocalHistoryToCloud() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Preparing upload…")
+            val result = repository.uploadLocalHistoryToCloud { done, total ->
+                _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Syncing $done / $total…")
+            }
+            _settingsState.value = if (result.isSuccess) {
+                SettingsUiState(statusMessage = "Uploaded ${result.getOrDefault(0)} encrypted message(s) to Firestore!")
+            } else {
+                SettingsUiState(
+                    statusMessage = result.exceptionOrNull()?.message ?: "Cloud upload failed.",
+                    isError = true
+                )
+            }
+            runSyncDiagnostics()
         }
     }
 
@@ -463,19 +505,17 @@ class MainViewModel(
         typingStopJob?.cancel()
         if (text.isNotBlank()) {
             val now = System.currentTimeMillis()
-            if (!isTypingActive || (now - lastTypingSentAtMs) > 3_000L) {
+            if (!isTypingActive || (now - lastTypingSentAtMs) > 8_000L) {
                 isTypingActive = true
                 lastTypingSentAtMs = now
                 repository.setTyping(true)
             }
             typingStopJob = viewModelScope.launch {
-                delay(3_500L)
+                delay(7_000L)
                 isTypingActive = false
-                repository.setTyping(false)
             }
         } else if (isTypingActive) {
             isTypingActive = false
-            repository.setTyping(false)
         }
     }
 
@@ -515,7 +555,7 @@ class MainViewModel(
         typingStopJob?.cancel()
         isTypingActive = false
         _chatState.value = _chatState.value.copy(draft = "", replyingTo = null)
-        repository.setTyping(false)
+        // Don't write typing:false on send — receiver clears typing automatically when message arrives (saves 50% writes!)
         viewModelScope.launch(Dispatchers.IO) {
             repository.sendTextMessage(text, replyRef)
         }
