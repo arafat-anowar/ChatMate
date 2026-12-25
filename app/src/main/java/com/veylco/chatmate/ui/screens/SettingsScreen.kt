@@ -96,6 +96,7 @@ fun SettingsScreen(
     syncDiagnostics: SyncDiagnostics?,
     checkingDiagnostics: Boolean,
     onRunDiagnostics: () -> Unit,
+    onCleanOldDevices: () -> Unit,
     onBack: () -> Unit,
     onPickProfilePhoto: () -> Unit,
     onRemoveProfilePhoto: () -> Unit,
@@ -359,15 +360,33 @@ fun SettingsScreen(
                             color = ChatMateColors.BorderSubtle,
                             modifier = Modifier.padding(horizontal = 16.dp)
                         )
-                        Text(
-                            text = "Last checked ${SimpleDateFormat("h:mm:ss a", Locale.getDefault()).format(Date(syncDiagnostics.checkedAt))}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ChatMateColors.TextHint,
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.End
-                        )
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color.White.copy(alpha = 0.06f))
+                                    .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(999.dp))
+                                    .clickable(onClick = onCleanOldDevices)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = "Clean old devices",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChatMateColors.TextHint
+                                )
+                            }
+                            Text(
+                                text = "Last checked ${SimpleDateFormat("h:mm:ss a", Locale.getDefault()).format(Date(syncDiagnostics.checkedAt))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ChatMateColors.TextHint
+                            )
+                        }
                     }
                 }
             }

@@ -121,6 +121,24 @@ class MainViewModel(
         }
     }
 
+    fun cleanOldWebDevices() {
+        viewModelScope.launch {
+            val result = repository.cleanOldWebDevices()
+            if (result.isSuccess) {
+                val removed = result.getOrDefault(0)
+                _settingsState.value = SettingsUiState(
+                    statusMessage = "Cleared $removed old Web device(s). Open your browser once to re-link it."
+                )
+            } else {
+                _settingsState.value = SettingsUiState(
+                    statusMessage = result.exceptionOrNull()?.message ?: "Failed to clean old Web devices.",
+                    isError = true
+                )
+            }
+            runSyncDiagnostics()
+        }
+    }
+
     /**
      * Only exposes decrypted PagingData while the app is unlocked.
      * Whenever the app locks, lockEpoch increments and flatMapLatest swaps to emptyFlow(),

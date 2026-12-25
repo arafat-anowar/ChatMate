@@ -83,10 +83,17 @@ class SecurityPreferences(
         _settings.value = loadSettings()
     }
 
+    fun pinLockoutRemainingSeconds(): Long {
+        val until = prefs.getLong(KEY_PIN_LOCK_UNTIL, 0L)
+        val remaining = until - System.currentTimeMillis()
+        return if (remaining > 0L) (remaining + 999L) / 1000L else 0L
+    }
+
     fun verifyPin(pin: String): Boolean {
+        if (pinLockoutRemainingSeconds() > 0L) return false
         val saltB64 = prefs.getString(KEY_PIN_SALT_B64, null) ?: return false
         val sealedHashB64 = prefs.getString(KEY_PIN_HASH_SEALED, null) ?: return false
-        return runCatching {
+        val matched = runCatching {
             val salt = Base64.decode(saltB64, Base64.NO_WRAP)
             val sealedHash = Base64.decode(sealedHashB64, Base64.NO_WRAP)
             val expectedB64 = cryptoManager.decryptLocal(sealedHash, PIN_AAD)
@@ -94,12 +101,35 @@ class SecurityPreferences(
             val actual = derivePinHash(pin, salt)
             MessageDigest.isEqual(expected, actual)
         }.getOrDefault(false)
+
+        if (matched) {
+            prefs.edit()
+                .remove(KEY_PIN_FAILS)
+                .remove(KEY_PIN_LOCK_UNTIL)
+                .apply()
+            return true
+        }
+        val fails = prefs.getInt(KEY_PIN_FAILS, 0) + 1
+        val cooldownSec = when {
+            fails >= 15 -> 300L
+            fails >= 10 -> 120L
+            fails >= 5 -> 30L
+            else -> 0L
+        }
+        val edit = prefs.edit().putInt(KEY_PIN_FAILS, fails)
+        if (cooldownSec > 0L) {
+            edit.putLong(KEY_PIN_LOCK_UNTIL, System.currentTimeMillis() + cooldownSec * 1000L)
+        }
+        edit.apply()
+        return false
     }
 
     fun clearPin() {
         prefs.edit()
             .remove(KEY_PIN_SALT_B64)
             .remove(KEY_PIN_HASH_SEALED)
+            .remove(KEY_PIN_FAILS)
+            .remove(KEY_PIN_LOCK_UNTIL)
             .putBoolean(KEY_PIN_ENABLED, false)
             .apply()
         _settings.value = loadSettings()
@@ -126,6 +156,8 @@ class SecurityPreferences(
         private const val KEY_PIN_SALT_B64 = "pin_salt_b64"
         private const val KEY_PIN_HASH_SEALED = "pin_hash_sealed"
         private const val KEY_PIN_LENGTH = "pin_length"
+        private const val KEY_PIN_FAILS = "pin_fail_count"
+        private const val KEY_PIN_LOCK_UNTIL = "pin_lock_until_ms"
         private const val KEY_LAST_BACKUP_AT = "last_backup_at"
         private const val KEY_LAST_BACKUP_SIZE = "last_backup_size"
         private const val KEY_LAST_BACKUP_COUNT = "last_backup_count"

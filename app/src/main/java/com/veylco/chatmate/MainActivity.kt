@@ -198,6 +198,7 @@ class MainActivity : FragmentActivity() {
                             syncDiagnostics = syncDiagnostics,
                             checkingDiagnostics = checkingDiagnostics,
                             onRunDiagnostics = viewModel::runSyncDiagnostics,
+                            onCleanOldDevices = viewModel::cleanOldWebDevices,
                             onBack = viewModel::closeSettings,
                             onPickProfilePhoto = ::onProfilePhotoRequested,
                             onRemoveProfilePhoto = viewModel::removeProfilePhoto,

@@ -4,13 +4,15 @@ import { Delete, Lock, Shuffle } from 'lucide-react';
 interface LockScreenProps {
   lockEpoch: number;
   pinLength: 4 | 6;
-  onVerifyPin: (pin: string) => Promise<boolean>;
+  onVerifyPin: (pin: string) => Promise<{ ok: boolean; lockoutSeconds?: number }>;
 }
 
 function shuffleDigits(): number[] {
   const arr = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const rand = new Uint32Array(arr.length);
+  crypto.getRandomValues(rand);
   for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = rand[i] % (i + 1);
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
@@ -28,9 +30,13 @@ export const LockScreen: React.FC<LockScreenProps> = ({ lockEpoch, pinLength, on
     const next = entered + digit;
     setEntered(next);
     if (next.length === pinLength) {
-      const ok = await onVerifyPin(next);
-      if (!ok) {
-        setError('Wrong PIN. Try again.');
+      const res = await onVerifyPin(next);
+      if (!res.ok) {
+        setError(
+          res.lockoutSeconds && res.lockoutSeconds > 0
+            ? `Too many attempts. Try again in ${res.lockoutSeconds}s.`
+            : 'Wrong PIN. Try again.'
+        );
         setShaking(true);
         setTimeout(() => {
           setShaking(false);

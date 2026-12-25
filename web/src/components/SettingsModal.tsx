@@ -29,6 +29,7 @@ interface SettingsModalProps {
   syncDiagnostics: SyncDiagnostics | null;
   checkingDiagnostics: boolean;
   onRunDiagnostics: () => Promise<void>;
+  onCleanOldDevices: () => Promise<void>;
   onClose: () => void;
   onSavePhoto: (base64Jpeg: string) => Promise<void>;
   onRemovePhoto: () => Promise<void>;
@@ -54,6 +55,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   syncDiagnostics,
   checkingDiagnostics,
   onRunDiagnostics,
+  onCleanOldDevices,
   onClose,
   onSavePhoto,
   onRemovePhoto,
@@ -298,8 +300,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       );
                     })}
                     {divider}
-                    <div style={{ padding: '9px 16px', fontSize: '11px', color: 'var(--hint)', textAlign: 'right' }}>
-                      Last checked {new Date(syncDiagnostics.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                    <div
+                      style={{
+                        padding: '10px 16px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void onCleanOldDevices()}
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 500,
+                          color: 'var(--hint)',
+                          padding: '5px 10px',
+                          borderRadius: '999px',
+                          background: 'rgba(255,255,255,0.05)',
+                          border: '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        Clean old devices
+                      </button>
+                      <span style={{ fontSize: '11px', color: 'var(--hint)' }}>
+                        Last checked {new Date(syncDiagnostics.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                      </span>
                     </div>
                   </>
                 )}

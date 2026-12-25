@@ -106,7 +106,9 @@ class ChatRepository(
     private val firestore: FirebaseFirestore?
         get() = if (isFirebaseInitialized) Firebase.firestore else null
 
-    private val _currentUid = MutableStateFlow(auth?.currentUser?.uid)
+    private val _currentUid = MutableStateFlow(
+        auth?.currentUser?.uid?.takeIf { AppConfig.isAllowedUser(it) }
+    )
     val currentUid: StateFlow<String?> = _currentUid.asStateFlow()
 
     private val _partnerPresence = MutableStateFlow(PartnerPresence())
@@ -125,10 +127,54 @@ class ChatRepository(
         _lastSendError.value = null
     }
 
+    /** Clears stale/excess Web browser keys from own user doc so messages only fan out to active devices. */
+    suspend fun cleanOldWebDevices(): Result<Int> = runCatching {
+        val uid = _currentUid.value ?: error("Not signed in.")
+        val db = firestore ?: error("Firebase is not initialized.")
+        val snap = db.collection("users").document(uid).get().await()
+        val oldCount = (snap.get("webDevices") as? Map<*, *>)?.size ?: 0
+        db.collection("users").document(uid)
+            .update(
+                mapOf(
+                    "webDevices" to emptyMap<String, Any>(),
+                    "webEcdhPublicKey" to "",
+                    "updatedAt" to System.currentTimeMillis()
+                )
+            )
+            .await()
+        oldCount
+    }
+
+    private suspend fun autoPruneOwnWebDevices(uid: String) {
+        val db = firestore ?: return
+        runCatching {
+            val snap = db.collection("users").document(uid).get().await()
+            val raw = snap.get("webDevices") as? Map<*, *> ?: return
+            val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+            val kept = raw.entries.mapNotNull { (k, v) ->
+                val id = k as? String ?: return@mapNotNull null
+                val info = v as? Map<*, *> ?: return@mapNotNull null
+                val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val upd = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+                if (upd > 0L && upd < cutoff) return@mapNotNull null
+                Triple(id, pub, upd)
+            }.sortedByDescending { it.third }.take(2)
+
+            if (kept.size < raw.size) {
+                val cleanMap = kept.associate { (id, pub, upd) ->
+                    id to mapOf("pubKey" to pub, "updatedAt" to upd)
+                }
+                db.collection("users").document(uid)
+                    .update(mapOf("webDevices" to cleanMap, "updatedAt" to System.currentTimeMillis()))
+                    .await()
+            }
+        }
+    }
+
     suspend fun runSyncDiagnostics(): SyncDiagnostics {
         val items = mutableListOf<SyncCheckItem>()
         val now = System.currentTimeMillis()
-        val cutoff = now - 30L * 24L * 60L * 60L * 1000L
+        val cutoff = now - 7L * 24L * 60L * 60L * 1000L
 
         val connected = checkNetworkConnected()
         _isOnline.value = connected
@@ -305,7 +351,16 @@ class ChatRepository(
         setPresence(online = false, typing = false)
         auth?.signOut()
         _currentUid.value = null
+        _partnerPresence.value = PartnerPresence()
+        _myProfile.value = MyProfile()
+        _lastSendError.value = null
+        clearDecryptedMemoryCache()
         mediaStore.clearDecryptedCache()
+        prefs.edit()
+            .remove(KEY_MY_NAME)
+            .remove(KEY_MY_PHOTO)
+            .remove(KEY_PARTNER_PUBKEY)
+            .apply()
     }
 
     private fun loadCachedMyProfile(): MyProfile {
@@ -454,7 +509,19 @@ class ChatRepository(
 
     suspend fun publishDeviceProfileAndStartSync() {
         val uid = _currentUid.value ?: return
+        if (!AppConfig.isAllowedUser(uid)) {
+            signOut()
+            return
+        }
         val db = firestore ?: return
+        // Verify account has not been disabled/revoked server-side
+        val revoked = runCatching {
+            auth?.currentUser?.getIdToken(true)?.await()
+        }.exceptionOrNull() is com.google.firebase.auth.FirebaseAuthInvalidUserException
+        if (revoked) {
+            signOut()
+            return
+        }
         _myProfile.value = loadCachedMyProfile()
         val myPubKey = cryptoManager.exportPublicKeyBase64()
         prefs.edit().putString(KEY_MY_PUBKEY, myPubKey).apply()
@@ -473,6 +540,7 @@ class ChatRepository(
             if (!token.isNullOrBlank()) put("fcmToken", token)
         }
         runCatching { db.collection("users").document(uid).set(data, SetOptions.merge()).await() }
+        autoPruneOwnWebDevices(uid)
         // Fetch own profile fields from Firestore (in case user updated name/photo on reinstall)
         runCatching {
             val snap = db.collection("users").document(uid).get().await()
@@ -966,7 +1034,7 @@ class ChatRepository(
 
         // 2b. Mirror an ECDH-encrypted copy to every active partner Web browser (Phone Web + PC Web).
         val webDevicesRaw = partnerSnap?.get("webDevices") as? Map<*, *>
-        val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+        val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
         val targets = webDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
             val devId = devIdAny as? String ?: return@mapNotNull null
             val info = infoAny as? Map<*, *> ?: return@mapNotNull null
@@ -974,7 +1042,7 @@ class ChatRepository(
             val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
             if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
             devId to pub
-        }?.take(5).orEmpty()
+        }?.take(2).orEmpty()
 
         if (targets.isNotEmpty()) {
             targets.forEach { (devId, pubKey) ->
@@ -1053,7 +1121,7 @@ class ChatRepository(
         runCatching {
             val mySnap = db.collection("users").document(myUid).get().await()
             val myWebDevicesRaw = mySnap.get("webDevices") as? Map<*, *>
-            val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+            val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
             val ownTargets = myWebDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
                 val devId = devIdAny as? String ?: return@mapNotNull null
                 val info = infoAny as? Map<*, *> ?: return@mapNotNull null
@@ -1061,7 +1129,7 @@ class ChatRepository(
                 val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
                 if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
                 devId to pub
-            }?.take(5).orEmpty()
+            }?.take(2).orEmpty()
 
             ownTargets.forEach { (devId, pubKey) ->
                 runCatching {
@@ -1243,7 +1311,7 @@ class ChatRepository(
             val mySnap = db.collection("users").document(myUid).get().await()
             val myWebDevicesRaw = mySnap.get("webDevices") as? Map<*, *> ?: return
             val now = System.currentTimeMillis()
-            val cutoff = now - 30L * 24L * 60L * 60L * 1000L
+            val cutoff = now - 7L * 24L * 60L * 60L * 1000L
             val ownWebIds = myWebDevicesRaw.entries.mapNotNull { (devIdAny, infoAny) ->
                 val devId = devIdAny as? String ?: return@mapNotNull null
                 val info = infoAny as? Map<*, *> ?: return@mapNotNull null
@@ -1251,7 +1319,7 @@ class ChatRepository(
                 val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
                 if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
                 devId
-            }.take(5)
+            }.take(2)
 
             ownWebIds.forEach { devId ->
                 runCatching {

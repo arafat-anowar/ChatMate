@@ -8,10 +8,10 @@ import {
   updatePassword,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, where } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
 import { auth, db } from './lib/firebase';
 import { isAllowedUser, isUidAllowlistConfigured, myFallbackNameFor, partnerNameFor, partnerUidFor } from './config';
-import { getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
+import { clearAllMessages, getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
 import { decryptBackupFile, exportEncryptedBackupBlob } from './lib/crypto';
 import { decryptEcdhMessage, encryptEcdhMessage, getOrCreateWebEcdhIdentity, getWebDeviceId } from './lib/ecdh';
 import { PreparedWebMedia, decryptMediaBytes, encryptMediaBytes } from './lib/media';
@@ -83,6 +83,21 @@ export const App: React.FC = () => {
     setSendError({ text, id: Date.now() });
   }, []);
 
+  const clearSensitiveSessionState = useCallback(() => {
+    setUid(null);
+    setMessages([]);
+    setMessagesLoaded(false);
+    setMyProfile({ uid: '', email: '', displayName: '' });
+    setPartnerPresence({ online: false, lastSeen: 0, typing: false, typingAt: 0 });
+    setSyncDiagnostics(null);
+    setSendError(null);
+    setSettingsOpen(false);
+    setStatusMessage(null);
+    myDeviceKeysRef.current = {};
+    inFlightPendingIdsRef.current.clear();
+    inFlightRelayIdsRef.current.clear();
+  }, []);
+
   const setPresence = useCallback(async (currentUid: string, online: boolean, typing: boolean) => {
     if (!db) return;
     const now = Date.now();
@@ -123,6 +138,8 @@ export const App: React.FC = () => {
         if (security.pinEnabled) {
           setIsLocked(true);
           setLockEpoch((e) => e + 1);
+          setSettingsOpen(false);
+          setSendError(null);
         }
       } else if (document.visibilityState === 'visible' && uid) {
         setPresence(uid, true, false);
@@ -132,7 +149,7 @@ export const App: React.FC = () => {
     return () => document.removeEventListener('visibilitychange', onVis);
   }, [uid, security.pinEnabled, setPresence]);
 
-  // Firebase Auth listener (with error handler & timeout so Loading screen never hangs)
+  // Firebase Auth listener — STRICTLY verifies session token with server before showing chat
   useEffect(() => {
     const firebaseAuth = auth;
     if (!firebaseAuth) {
@@ -142,6 +159,8 @@ export const App: React.FC = () => {
 
     const slowTimer = window.setTimeout(() => setAuthSlow(true), 2000);
     const fallbackTimer = window.setTimeout(() => {
+      // Never allow unverified session into chat on timeout — always stay on LoginScreen
+      clearSensitiveSessionState();
       setAuthReady(true);
     }, 5000);
 
@@ -152,19 +171,45 @@ export const App: React.FC = () => {
         window.clearTimeout(fallbackTimer);
         try {
           if (!user) {
-            setUid(null);
+            clearSensitiveSessionState();
             return;
           }
           if (!isAllowedUser(user.uid)) {
             await firebaseSignOut(firebaseAuth).catch(() => undefined);
+            await clearAllMessages().catch(() => undefined);
+            clearSensitiveSessionState();
             setLoginError(
               isUidAllowlistConfigured()
                 ? 'This account is not authorized for ChatMate.'
                 : 'Configure VITE_ALLOWED_UID_A and VITE_ALLOWED_UID_B in web/.env.local.'
             );
-            setUid(null);
             return;
           }
+
+          // Force-verify token with Firebase Auth server so dead/revoked/blocked auth NEVER bypasses login
+          try {
+            await user.getIdToken(true);
+          } catch (tokenErr) {
+            console.error('[ChatMate] Token verification failed:', tokenErr);
+            const code = (tokenErr as { code?: string })?.code || '';
+            if (
+              code === 'auth/user-disabled' ||
+              code === 'auth/user-token-expired' ||
+              code === 'auth/invalid-user-token'
+            ) {
+              await firebaseSignOut(firebaseAuth).catch(() => undefined);
+              await clearAllMessages().catch(() => undefined);
+            }
+            clearSensitiveSessionState();
+            setLoginError(
+              tokenErr instanceof Error
+                ? tokenErr.message
+                : 'Firebase authentication failed. Please sign in again.'
+            );
+            return;
+          }
+
+          setLoginError(null);
           setUid(user.uid);
           setMyProfile({
             uid: user.uid,
@@ -177,6 +222,7 @@ export const App: React.FC = () => {
           setMessagesLoaded(true);
         } catch (err) {
           console.error('[ChatMate] Auth init error:', err);
+          clearSensitiveSessionState();
           setLoginError(err instanceof Error ? err.message : 'Failed to initialize session.');
         } finally {
           setAuthReady(true);
@@ -186,6 +232,7 @@ export const App: React.FC = () => {
         window.clearTimeout(slowTimer);
         window.clearTimeout(fallbackTimer);
         console.error('[ChatMate] onAuthStateChanged error:', err);
+        clearSensitiveSessionState();
         setLoginError(err.message || 'Authentication service failed to load.');
         setAuthReady(true);
       }
@@ -196,7 +243,7 @@ export const App: React.FC = () => {
       window.clearTimeout(fallbackTimer);
       unsubscribe();
     };
-  }, []);
+  }, [clearSensitiveSessionState]);
 
   // Load own profile, publish Web ECDH public key & subscribe to partner presence/relay/events
   useEffect(() => {
@@ -206,25 +253,56 @@ export const App: React.FC = () => {
 
     const myDeviceId = getWebDeviceId();
 
-    // Publish this browser's ECDH public key under webDevices.{deviceId} so multiple
-    // browsers (e.g. Phone Web + PC Web) NEVER overwrite each other's encryption keys.
+    // Publish this browser's ECDH public key under webDevices.{deviceId} AND auto-prune
+    // to keep at most 2 active Web browsers (within 7 days) so dead/Incognito tabs never pile up.
     getOrCreateWebEcdhIdentity()
-      .then((identity) =>
-        setDoc(
-          doc(firestoreDb, 'users', uid),
-          {
+      .then(async (identity) => {
+        const now = Date.now();
+        const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+        const userRef = doc(firestoreDb, 'users', uid);
+        const existingSnap = await getDoc(userRef).catch(() => null);
+        const existingMap = (existingSnap?.exists()
+          ? (existingSnap.data().webDevices as Record<string, { pubKey?: string; updatedAt?: number }>)
+          : undefined) || {};
+
+        const keptOther = Object.entries(existingMap)
+          .filter(
+            ([devId, info]) =>
+              devId !== myDeviceId &&
+              Boolean(info?.pubKey) &&
+              (!info?.updatedAt || Number(info.updatedAt) >= cutoff)
+          )
+          .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+          .slice(0, 1);
+
+        const nextDevices: Record<string, { pubKey: string; updatedAt: number }> = {
+          [myDeviceId]: { pubKey: identity.publicKeySpkiBase64, updatedAt: now },
+        };
+        for (const [devId, info] of keptOther) {
+          nextDevices[devId] = {
+            pubKey: String(info.pubKey),
+            updatedAt: Number(info.updatedAt || now),
+          };
+        }
+
+        if (existingSnap?.exists()) {
+          await updateDoc(userRef, {
             webEcdhPublicKey: identity.publicKeySpkiBase64,
-            webDevices: {
-              [myDeviceId]: {
-                pubKey: identity.publicKeySpkiBase64,
-                updatedAt: Date.now(),
-              },
+            webDevices: nextDevices,
+            updatedAt: now,
+          });
+        } else {
+          await setDoc(
+            userRef,
+            {
+              webEcdhPublicKey: identity.publicKeySpkiBase64,
+              webDevices: nextDevices,
+              updatedAt: now,
             },
-            updatedAt: Date.now(),
-          },
-          { merge: true }
-        )
-      )
+            { merge: true }
+          );
+        }
+      })
       .catch(() => undefined);
 
     const unsubSelf = onSnapshot(doc(firestoreDb, 'users', uid), (snap) => {
@@ -272,7 +350,7 @@ export const App: React.FC = () => {
             (!info?.updatedAt || Number(info.updatedAt) >= cutoff)
         )
         .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
-        .slice(0, 5);
+        .slice(0, 2);
 
       for (const [devId] of ownWebDevices) {
         const eid = `${messageId}_${eventType}_self_w_${devId}`;
@@ -377,9 +455,14 @@ export const App: React.FC = () => {
               const idToken = await auth.currentUser.getIdToken(false);
               const encBytes = await downloadEncryptedMedia(payload.mp, idToken);
               const plainBytes = await decryptMediaBytes(encBytes, payload.mk, logicalId);
-              const mime = payload.mt || 'application/octet-stream';
+              const rawMime = (payload.mt || 'application/octet-stream').toLowerCase();
+              // Block executable/HTML/SVG inline rendering to prevent XSS inside data URLs
+              const safeMime =
+                rawMime.includes('html') || rawMime.includes('svg') || rawMime.includes('javascript')
+                  ? 'application/octet-stream'
+                  : rawMime;
               const ab = plainBytes.buffer.slice(plainBytes.byteOffset, plainBytes.byteOffset + plainBytes.byteLength) as ArrayBuffer;
-              const blob = new Blob([ab], { type: mime });
+              const blob = new Blob([ab], { type: safeMime });
               mediaDataUrl = await new Promise<string>((resolve, reject) => {
                 const reader = new FileReader();
                 reader.onload = () => resolve(String(reader.result));
@@ -500,6 +583,7 @@ export const App: React.FC = () => {
 
   const handleLogin = async (email: string, password: string) => {
     if (!auth) {
+      clearSensitiveSessionState();
       setLoginError('Add your Firebase Web config to web/.env.local first.');
       return;
     }
@@ -508,13 +592,16 @@ export const App: React.FC = () => {
     try {
       const cred = await signInWithEmailAndPassword(auth, email, password);
       if (!isAllowedUser(cred.user.uid)) {
-        await firebaseSignOut(auth);
+        await firebaseSignOut(auth).catch(() => undefined);
+        await clearAllMessages().catch(() => undefined);
+        clearSensitiveSessionState();
         setLoginError('This account is not authorized for ChatMate.');
       } else if (security.pinEnabled) {
         setIsLocked(true);
         setLockEpoch((e) => e + 1);
       }
     } catch (err) {
+      clearSensitiveSessionState();
       setLoginError(err instanceof Error ? err.message : 'Sign in failed.');
     } finally {
       setLoginLoading(false);
@@ -564,7 +651,7 @@ export const App: React.FC = () => {
       Object.entries(raw)
         .filter(([, info]) => Boolean(info?.pubKey) && (!info?.updatedAt || Number(info.updatedAt) >= cutoff))
         .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
-        .slice(0, 5);
+        .slice(0, 2);
 
     let androidKey = partnerPresence.ecdhPublicKey || '';
     let webKey = partnerPresence.webEcdhPublicKey || '';
@@ -703,7 +790,7 @@ export const App: React.FC = () => {
             (!info?.updatedAt || Number(info.updatedAt) >= cutoff)
         )
         .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
-        .slice(0, 5);
+        .slice(0, 2);
 
       for (const [devId, info] of ownOtherWeb) {
         selfWrites.push(
@@ -1053,7 +1140,7 @@ export const App: React.FC = () => {
           Boolean(info?.pubKey) &&
           (!info?.updatedAt || Number(info.updatedAt) >= cutoff)
       )
-      .slice(0, 5);
+      .slice(0, 2);
     for (const [devId] of ownOtherWeb) {
       const selfW = `${id}_DELETE_self_w_${devId}`;
       deleteWrites.push(
@@ -1203,6 +1290,34 @@ export const App: React.FC = () => {
       setCheckingDiagnostics(false);
     }
   }, [uid, isDemoMode, sendError]);
+
+  const cleanOldWebDevices = useCallback(async () => {
+    if (!uid || !db || isDemoMode) return;
+    try {
+      const identity = await getOrCreateWebEcdhIdentity();
+      const myDeviceId = getWebDeviceId();
+      const now = Date.now();
+      const onlyMe = {
+        [myDeviceId]: {
+          pubKey: identity.publicKeySpkiBase64,
+          updatedAt: now,
+        },
+      };
+      await updateDoc(doc(db, 'users', uid), {
+        webEcdhPublicKey: identity.publicKeySpkiBase64,
+        webDevices: onlyMe,
+        updatedAt: now,
+      });
+      myDeviceKeysRef.current = {
+        ...myDeviceKeysRef.current,
+        webDevices: onlyMe,
+      };
+      showStatus('Old Web devices cleared. Only this browser is active now.');
+      await runSyncDiagnostics();
+    } catch (err) {
+      showStatus(err instanceof Error ? err.message : 'Failed to clean old devices.', true);
+    }
+  }, [uid, isDemoMode, runSyncDiagnostics]);
 
   if (!authReady) {
     return (
@@ -1366,9 +1481,9 @@ export const App: React.FC = () => {
         lockEpoch={lockEpoch}
         pinLength={security.pinLength}
         onVerifyPin={async (pin) => {
-          const ok = await verifyWebPin(pin);
-          if (ok) setIsLocked(false);
-          return ok;
+          const res = await verifyWebPin(pin);
+          if (res.ok) setIsLocked(false);
+          return res;
         }}
       />
     );
@@ -1385,6 +1500,7 @@ export const App: React.FC = () => {
         syncDiagnostics={syncDiagnostics}
         checkingDiagnostics={checkingDiagnostics}
         onRunDiagnostics={runSyncDiagnostics}
+        onCleanOldDevices={cleanOldWebDevices}
         onClose={() => {
           setSettingsOpen(false);
           setStatusMessage(null);
@@ -1492,11 +1608,11 @@ export const App: React.FC = () => {
         onSignOut={async () => {
           if (!isDemoMode && auth) {
             await setPresence(uid, false, false);
-            await firebaseSignOut(auth);
+            await firebaseSignOut(auth).catch(() => undefined);
           }
+          await clearAllMessages().catch(() => undefined);
           setIsDemoMode(false);
-          setSettingsOpen(false);
-          setUid(null);
+          clearSensitiveSessionState();
         }}
       />
     );
