@@ -29,8 +29,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
+import com.veylco.chatmate.ui.screens.QrScannerActivity
 import com.veylco.chatmate.ui.theme.ChatMateColors
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -89,9 +88,13 @@ class MainActivity : FragmentActivity() {
         }
 
     private val qrScanLauncher =
-        registerForActivityResult(ScanContract()) { result ->
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             app.lockManager.clearExternalFlowFlag()
-            val contents = result.contents?.trim()?.takeIf { it.isNotBlank() } ?: return@registerForActivityResult
+            if (result.resultCode != RESULT_OK) return@registerForActivityResult
+            val contents = result.data
+                ?.getStringExtra(QrScannerActivity.EXTRA_QR_TEXT)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return@registerForActivityResult
             if (!contents.startsWith("chatmate-link://")) {
                 viewModel.showError("Not a valid ChatMate Web QR code.")
                 return@registerForActivityResult
@@ -101,13 +104,7 @@ class MainActivity : FragmentActivity() {
 
     private fun launchQrScanner() {
         app.lockManager.markLaunchingExternalFlow()
-        val options = ScanOptions().apply {
-            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("Scan the QR code shown on ChatMate Web")
-            setBeepEnabled(false)
-            setOrientationLocked(false)
-        }
-        qrScanLauncher.launch(options)
+        qrScanLauncher.launch(Intent(this, QrScannerActivity::class.java))
     }
 
     private val takePictureLauncher =
@@ -194,6 +191,9 @@ class MainActivity : FragmentActivity() {
                 val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
                 val isGalleryOpen by viewModel.isGalleryOpen.collectAsState()
                 val isLinkedDevicesOpen by viewModel.isLinkedDevicesOpen.collectAsState()
+                val linkedStatusMessage by viewModel.linkedStatusMessage.collectAsState()
+                val linkedStatusIsError by viewModel.linkedStatusIsError.collectAsState()
+                val isLinkingBrowser by viewModel.isLinkingBrowser.collectAsState()
                 val galleryMedia by viewModel.galleryMedia.collectAsState()
                 val galleryLinkMessages by viewModel.galleryLinkMessages.collectAsState()
                 val isGalleryLoading by viewModel.isGalleryLoading.collectAsState()
@@ -236,12 +236,14 @@ class MainActivity : FragmentActivity() {
 
                     isLinkedDevicesOpen -> {
                         LinkedDevicesScreen(
-                            statusMessage = settingsState.statusMessage,
-                            statusIsError = settingsState.isError,
-                            isBusy = settingsState.isBusy,
+                            statusMessage = linkedStatusMessage,
+                            statusIsError = linkedStatusIsError,
+                            isBusy = isLinkingBrowser,
                             onBack = viewModel::closeLinkedDevices,
                             onScanQrClick = ::launchQrScanner,
-                            onCleanOldDevices = viewModel::cleanOldWebDevices
+                            onCleanOldDevices = {
+                                viewModel.cleanOldWebDevices()
+                            }
                         )
                     }
 

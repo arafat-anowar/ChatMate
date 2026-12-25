@@ -25,6 +25,7 @@ import com.veylco.chatmate.data.model.MessagePayload
 import com.veylco.chatmate.data.model.MessageStatus
 import com.veylco.chatmate.data.model.MessageType
 import com.veylco.chatmate.data.model.ReplyReference
+import com.veylco.chatmate.data.remote.CloudflareChatClient
 import com.veylco.chatmate.data.remote.PushNotificationClient
 import com.veylco.chatmate.data.remote.SupabaseStorageClient
 import com.veylco.chatmate.media.PreparedMedia
@@ -93,7 +94,8 @@ class ChatRepository(
     private val cryptoManager: CryptoManager,
     val mediaStore: EncryptedMediaStore,
     private val storageClient: SupabaseStorageClient = SupabaseStorageClient(),
-    private val pushClient: PushNotificationClient = PushNotificationClient()
+    private val pushClient: PushNotificationClient = PushNotificationClient(),
+    private val cfChatClient: CloudflareChatClient = CloudflareChatClient()
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefs = context.getSharedPreferences("chatmate_meta", Context.MODE_PRIVATE)
@@ -336,12 +338,110 @@ class ChatRepository(
             detail = if (historyCrypto.hasKey()) "Active (Option B · E2EE)" else "Off — enable in Settings → Backup"
         )
         items += SyncCheckItem(
+            label = "Cloudflare D1 Chat Sync",
+            state = if (cfD1Active) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = if (cfD1Active) "Active (5M reads · 100K writes/day FREE)" else "Using Firestore fallback (bind CHAT_DB on Worker)"
+        )
+        items += SyncCheckItem(
             label = if (q.isWarning) "Firestore Quota WARNING (≥70%)" else "Firestore Quota (Today)",
             state = if (q.isWarning) SyncCheckState.ERROR else SyncCheckState.OK,
             detail = q.summaryLine
         )
 
         return SyncDiagnostics(checkedAt = now, items = items)
+    }
+
+    private var cfSyncJob: kotlinx.coroutines.Job? = null
+    @Volatile private var cfD1Active: Boolean = false
+    @Volatile private var cfLastPresenceBeatMs: Long = 0L
+
+    private fun startCloudflareSyncLoop(myUid: String) {
+        cfSyncJob?.cancel()
+        cfSyncJob = scope.launch {
+            val ready = cfChatClient.isD1Ready(force = true)
+            cfD1Active = ready
+            if (!ready) return@launch
+            // Stop Firestore history listener once Cloudflare D1 is active (0 Firestore reads!)
+            historyListener?.remove()
+            historyListener = null
+            if (!historyCrypto.hasKey()) return@launch
+            while (true) {
+                runCatching {
+                    val token = auth?.currentUser?.getIdToken(false)?.await()?.token ?: return@runCatching
+                    val since = prefs.getLong(KEY_CF_LAST_SYNC, 0L)
+                    val rows = cfChatClient.syncMessages(since, token, 500).getOrNull().orEmpty()
+                    if (rows.isNotEmpty()) {
+                        var maxUpd = since
+                        val toInsert = ArrayList<MessageEntity>(rows.size)
+                        val deliveredIds = mutableListOf<String>()
+                        for (row in rows) {
+                            if (row.updatedAt > maxUpd) maxUpd = row.updatedAt
+                            if (row.isDeleted) {
+                                val empty = cryptoManager.encryptLocal(MessagePayload(MessageType.TEXT).toJsonString(), row.id)
+                                messageDao.markDeleted(row.id, empty)
+                                continue
+                            }
+                            if (row.senderUid == myUid) {
+                                when (row.status) {
+                                    "SEEN" -> messageDao.updateStatusIfNotDeleted(row.id, MessageStatus.SEEN.name)
+                                    "DELIVERED" -> messageDao.markDeliveredIfNotSeenOrDeleted(row.id)
+                                }
+                            } else if (row.status == "SENT") {
+                                deliveredIds.add(row.id)
+                            }
+                            val payload = runCatching {
+                                MessagePayload.fromJsonString(historyCrypto.decrypt(row.ciphertext, row.id))
+                            }.getOrNull() ?: continue
+                            toInsert.add(
+                                MessageEntity(
+                                    id = row.id,
+                                    senderUid = row.senderUid,
+                                    type = payload.type.name,
+                                    timestamp = row.createdAt,
+                                    status = when {
+                                        row.status == "SEEN" -> MessageStatus.SEEN.name
+                                        row.status == "DELIVERED" -> MessageStatus.DELIVERED.name
+                                        row.senderUid == myUid -> MessageStatus.SENT.name
+                                        else -> MessageStatus.DELIVERED.name
+                                    },
+                                    uploadProgress = 1f,
+                                    isDeleted = false,
+                                    expiresAt = row.createdAt + AppConfig.RELAY_EXPIRY_MILLIS,
+                                    mediaObjectPath = payload.mediaObjectPath,
+                                    encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), row.id)
+                                )
+                            )
+                        }
+                        if (toInsert.isNotEmpty()) messageDao.insertAllIgnore(toInsert)
+                        if (deliveredIds.isNotEmpty()) cfChatClient.updateStatus(deliveredIds, "DELIVERED", token)
+                        if (maxUpd > since) prefs.edit().putLong(KEY_CF_LAST_SYNC, maxUpd).apply()
+                    }
+                    // Presence: mostly GET (1 read), POST heartbeat at most once per 45s to keep D1 writes tiny
+                    val now = System.currentTimeMillis()
+                    val p = if (now - cfLastPresenceBeatMs >= 45_000L) {
+                        cfLastPresenceBeatMs = now
+                        cfChatClient.updatePresence(online = true, typing = null, idToken = token).getOrNull()
+                    } else {
+                        cfChatClient.getPresence(token).getOrNull()
+                    }
+                    if (p != null) {
+                        _partnerPresence.value = _partnerPresence.value.copy(
+                            online = p.online,
+                            lastSeen = if (p.lastSeen > 0L) p.lastSeen else _partnerPresence.value.lastSeen,
+                            typing = p.typing,
+                            displayName = p.displayName ?: _partnerPresence.value.displayName,
+                            photoBase64 = p.photoBase64 ?: _partnerPresence.value.photoBase64
+                        )
+                    }
+                }
+                kotlinx.coroutines.delay(3500L)
+            }
+        }
+    }
+
+    private fun stopListenersInternalCf() {
+        cfSyncJob?.cancel()
+        cfSyncJob = null
     }
 
     private var relayListener: ListenerRegistration? = null
@@ -627,10 +727,23 @@ class ChatRepository(
      */
     fun setPresence(online: Boolean, typing: Boolean = false) {
         val uid = _currentUid.value ?: return
-        val db = firestore ?: return
         val now = System.currentTimeMillis()
         val stateChanged = lastOnlineWritten != online
         val cooledDown = (now - lastOnlineWriteAtMs) >= ONLINE_THROTTLE_MS
+        if (cfD1Active) {
+            if (stateChanged || cooledDown || typing != lastTypingWritten) {
+                lastOnlineWritten = online
+                lastOnlineWriteAtMs = now
+                lastTypingWritten = online && typing
+                cfLastPresenceBeatMs = now
+                scope.launch {
+                    val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull() ?: return@launch
+                    cfChatClient.updatePresence(online = online, typing = if (online) typing else false, idToken = token)
+                }
+            }
+            return
+        }
+        val db = firestore ?: return
         if (stateChanged || cooledDown) {
             lastOnlineWritten = online
             lastOnlineWriteAtMs = now
@@ -657,7 +770,6 @@ class ChatRepository(
      */
     fun setTyping(typing: Boolean) {
         val uid = _currentUid.value ?: return
-        val db = firestore ?: return
         val now = System.currentTimeMillis()
         if (typing && lastTypingWritten && (now - lastTypingWriteAtMs) < TYPING_THROTTLE_MS) {
             return
@@ -665,6 +777,16 @@ class ChatRepository(
         if (!typing && !lastTypingWritten) {
             return
         }
+        if (cfD1Active) {
+            lastTypingWritten = typing
+            lastTypingWriteAtMs = now
+            scope.launch {
+                val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull() ?: return@launch
+                cfChatClient.updatePresence(online = null, typing = typing, idToken = token)
+            }
+            return
+        }
+        val db = firestore ?: return
         lastTypingWritten = typing
         lastTypingWriteAtMs = now
         val updates = mapOf(
@@ -866,6 +988,11 @@ class ChatRepository(
             storageClient.deleteObject(entity.mediaObjectPath, idToken)
         }
 
+        if (cfD1Active && idToken != null) {
+            if (cfChatClient.deleteMessage(messageId, idToken).isSuccess) {
+                return
+            }
+        }
         // Send DELETE event so the receiver removes their local encrypted copy as well.
         val eventId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
@@ -909,6 +1036,13 @@ class ChatRepository(
         val ids = messageDao.getUnseenIncomingIds(myUid)
         if (ids.isEmpty()) return
         messageDao.markAllIncomingSeen(myUid)
+        if (cfD1Active) {
+            val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token != null) {
+                cfChatClient.updateStatus(ids, "SEEN", token)
+                return
+            }
+        }
         val now = System.currentTimeMillis()
         // Batch all unseen message IDs into a single event document (1 write per open!)
         ids.chunked(200).forEach { chunk ->
@@ -1049,13 +1183,38 @@ class ChatRepository(
                 }
             }
         startHistoryListener(myUid)
+        startCloudflareSyncLoop(myUid)
     }
 
     suspend fun enableHistorySync(passphrase: String): Result<Int> = runCatching {
         val myUid = _currentUid.value ?: error("Not signed in.")
         val partnerUid = AppConfig.partnerUidFor(myUid) ?: error("Partner UID not configured.")
-        val db = firestore ?: error("Firebase is not initialized.")
         val derived = historyCrypto.deriveKeyBytesOnly(passphrase, myUid, partnerUid)
+        val useCf = cfD1Active || cfChatClient.isD1Ready(force = false)
+        if (useCf) {
+            val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+                ?: error("Auth token unavailable.")
+            val existingCt = cfChatClient.getMeta(HistoryCrypto.CANARY_ID, token).getOrThrow()
+            if (!existingCt.isNullOrBlank()) {
+                val plain = runCatching {
+                    historyCrypto.decrypt(existingCt, HistoryCrypto.CANARY_ID, derived)
+                }.getOrNull()
+                require(plain == HistoryCrypto.CANARY_TEXT) {
+                    "Wrong Sync Passphrase — does not match existing cloud history."
+                }
+            } else {
+                val ct = historyCrypto.encrypt(HistoryCrypto.CANARY_TEXT, HistoryCrypto.CANARY_ID, derived)
+                cfChatClient.putMeta(HistoryCrypto.CANARY_ID, ct, token).getOrThrow()
+            }
+            cfD1Active = true
+            historyCrypto.persistDerivedKey(derived)
+            historyCrypto.resetLastSyncMs()
+            prefs.edit().putLong(KEY_CF_LAST_SYNC, 0L).apply()
+            _historySyncEnabled.value = true
+            startCloudflareSyncLoop(myUid)
+            return@runCatching 0
+        }
+        val db = firestore ?: error("Firebase is not initialized.")
         val metaRef = db.collection("history").document(HistoryCrypto.CANARY_ID)
         val metaSnap = metaRef.get().await()
         quotaTracker.recordReads(1)
@@ -1098,12 +1257,42 @@ class ChatRepository(
     }
 
     suspend fun uploadLocalHistoryToCloud(onProgress: (done: Int, total: Int) -> Unit): Result<Int> = runCatching {
-        val db = firestore ?: error("Firebase is not initialized.")
         require(historyCrypto.hasKey()) { "Enable Cloud History Sync passphrase first." }
         val all = messageDao.getAllOrdered().filter { !it.isDeleted }
         val total = all.size
         var uploaded = 0
         val chunkSize = 400
+        if (cfD1Active) {
+            val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+                ?: error("Auth token unavailable.")
+            for (start in 0 until total step chunkSize) {
+                val end = minOf(start + chunkSize, total)
+                val items = ArrayList<org.json.JSONObject>(end - start)
+                for (i in start until end) {
+                    val entity = all[i]
+                    val payload = runCatching {
+                        MessagePayload.fromJsonString(cryptoManager.decryptLocal(entity.encryptedPayload, entity.id))
+                    }.getOrNull() ?: continue
+                    val ct = historyCrypto.encrypt(payload.toJsonString(), entity.id)
+                    items.add(
+                        org.json.JSONObject().apply {
+                            put("id", entity.id)
+                            put("senderUid", entity.senderUid)
+                            put("type", entity.type)
+                            put("createdAt", entity.timestamp)
+                            put("ciphertext", ct)
+                        }
+                    )
+                }
+                if (items.isNotEmpty()) {
+                    cfChatClient.sendBatch(items, token).getOrThrow()
+                }
+                uploaded = end
+                onProgress(uploaded, total)
+            }
+            return@runCatching uploaded
+        }
+        val db = firestore ?: error("Firebase is not initialized.")
         for (start in 0 until total step chunkSize) {
             val end = minOf(start + chunkSize, total)
             val batch = db.batch()
@@ -1194,6 +1383,13 @@ class ChatRepository(
     }
 
     suspend fun hasCloudHistoryCanary(): Boolean {
+        if (cfD1Active || cfChatClient.isD1Ready(force = false)) {
+            val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token != null) {
+                val res = cfChatClient.getMeta(HistoryCrypto.CANARY_ID, token)
+                if (res.isSuccess) return !res.getOrNull().isNullOrBlank()
+            }
+        }
         val db = firestore ?: return false
         return runCatching {
             val snap = db.collection("history").document(HistoryCrypto.CANARY_ID).get().await()
@@ -1251,19 +1447,21 @@ class ChatRepository(
         }.getOrThrow()
 
         onProgress("Updating encrypted archive pointer…")
-        val archRef = db.collection("history").document(HistoryCrypto.ARCHIVE_ID)
-        val existingSnap = archRef.get().await()
-        quotaTracker.recordReads(1)
+        val useCf = cfD1Active || cfChatClient.isD1Ready(force = false)
+        val existingCt = if (useCf) {
+            cfChatClient.getMeta(HistoryCrypto.ARCHIVE_ID, token).getOrNull().orEmpty()
+        } else {
+            val existingSnap = db.collection("history").document(HistoryCrypto.ARCHIVE_ID).get().await()
+            quotaTracker.recordReads(1)
+            if (existingSnap.exists()) existingSnap.getString("ciphertext").orEmpty() else ""
+        }
         val archives = org.json.JSONArray()
-        if (existingSnap.exists()) {
-            val oldCt = existingSnap.getString("ciphertext").orEmpty()
-            if (oldCt.isNotBlank()) {
-                runCatching {
-                    val oldJson = org.json.JSONObject(historyCrypto.decrypt(oldCt, HistoryCrypto.ARCHIVE_ID))
-                    val oldArr = oldJson.optJSONArray("archives")
-                    if (oldArr != null) {
-                        for (i in 0 until oldArr.length()) archives.put(oldArr.getJSONObject(i))
-                    }
+        if (existingCt.isNotBlank()) {
+            runCatching {
+                val oldJson = org.json.JSONObject(historyCrypto.decrypt(existingCt, HistoryCrypto.ARCHIVE_ID))
+                val oldArr = oldJson.optJSONArray("archives")
+                if (oldArr != null) {
+                    for (i in 0 until oldArr.length()) archives.put(oldArr.getJSONObject(i))
                 }
             }
         }
@@ -1284,18 +1482,22 @@ class ChatRepository(
             org.json.JSONObject().put("archives", trimmed).toString(),
             HistoryCrypto.ARCHIVE_ID
         )
-        archRef.set(
-            mapOf(
-                "id" to HistoryCrypto.ARCHIVE_ID,
-                "senderUid" to myUid,
-                "type" to "ARCHIVE",
-                "createdAt" to now,
-                "updatedAt" to now,
-                "isDeleted" to false,
-                "ciphertext" to ptrCt
-            )
-        ).await()
-        quotaTracker.recordWrites(1)
+        if (useCf) {
+            cfChatClient.putMeta(HistoryCrypto.ARCHIVE_ID, ptrCt, token).getOrThrow()
+        } else {
+            db.collection("history").document(HistoryCrypto.ARCHIVE_ID).set(
+                mapOf(
+                    "id" to HistoryCrypto.ARCHIVE_ID,
+                    "senderUid" to myUid,
+                    "type" to "ARCHIVE",
+                    "createdAt" to now,
+                    "updatedAt" to now,
+                    "isDeleted" to false,
+                    "ciphertext" to ptrCt
+                )
+            ).await()
+            quotaTracker.recordWrites(1)
+        }
         count to encBytes.size.toLong()
     }
 
@@ -1304,30 +1506,35 @@ class ChatRepository(
         onProgress: (String) -> Unit
     ): Result<Int> = runCatching {
         val myUid = _currentUid.value ?: error("Not signed in.")
-        val db = firestore ?: error("Firebase is not initialized.")
         require(historyCrypto.hasKey()) { "Enable Cloud History Sync passphrase first." }
         if (!AppConfig.isR2Configured) {
             if (allowMissing) return@runCatching 0
             error("Cloudflare R2 is not configured (add R2_WORKER_URL to local.properties).")
         }
 
+        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
+            ?: error("Auth token unavailable. Sign in again.")
+
         onProgress("Reading archive index…")
-        val archSnap = db.collection("history").document(HistoryCrypto.ARCHIVE_ID).get().await()
-        quotaTracker.recordReads(1)
-        if (!archSnap.exists()) {
+        val useCf = cfD1Active || cfChatClient.isD1Ready(force = false)
+        val ct = if (useCf) {
+            cfChatClient.getMeta(HistoryCrypto.ARCHIVE_ID, token).getOrNull().orEmpty()
+        } else {
+            val db = firestore ?: error("Firebase is not initialized.")
+            val archSnap = db.collection("history").document(HistoryCrypto.ARCHIVE_ID).get().await()
+            quotaTracker.recordReads(1)
+            if (archSnap.exists()) archSnap.getString("ciphertext").orEmpty() else ""
+        }
+        if (ct.isBlank()) {
             if (allowMissing) return@runCatching 0
             error("No R2 history archive found yet.")
         }
-        val ct = archSnap.getString("ciphertext").orEmpty()
         val meta = org.json.JSONObject(historyCrypto.decrypt(ct, HistoryCrypto.ARCHIVE_ID))
         val archives = meta.optJSONArray("archives")
         if (archives == null || archives.length() == 0) {
             if (allowMissing) return@runCatching 0
             error("R2 history archive list is empty.")
         }
-
-        val token = auth?.currentUser?.getIdToken(false)?.await()?.token
-            ?: error("Auth token unavailable. Sign in again.")
 
         var totalRestored = 0
         for (idx in 0 until archives.length()) {
@@ -1392,9 +1599,15 @@ class ChatRepository(
         val db = firestore ?: return
         val lastSync = historyCrypto.getLastSyncMs()
         val query = if (lastSync > 0L) {
-            db.collection("history").whereGreaterThan("updatedAt", lastSync)
-        } else {
             db.collection("history")
+                .whereGreaterThan("updatedAt", lastSync)
+                .orderBy("updatedAt", com.google.firebase.firestore.Query.Direction.ASCENDING)
+                .limit(300)
+        } else {
+            // Hard safety cap: never pull 17,000+ old docs on fresh link/install; older history comes from R2 Archive (1 read)!
+            db.collection("history")
+                .orderBy("updatedAt", com.google.firebase.firestore.Query.Direction.DESCENDING)
+                .limit(200)
         }
         historyListener = query.addSnapshotListener { snap, _ ->
             val changes = snap?.documentChanges?.filter {
@@ -1459,6 +1672,7 @@ class ChatRepository(
         partnerListener = null
         historyListener?.remove()
         historyListener = null
+        stopListenersInternalCf()
     }
 
     private suspend fun attemptRelaySend(entity: MessageEntity, payload: MessagePayload) {
@@ -1480,6 +1694,49 @@ class ChatRepository(
             return
         }
         _isOnline.value = true
+
+        // Cloudflare D1 path (5M reads/day, 100K writes/day FREE — 0 Firestore reads/writes!)
+        if (cfD1Active && historyCrypto.hasKey()) {
+            val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+            if (token != null) {
+                if (payload.mediaObjectPath != null) {
+                    messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, 0.05f)
+                    val encryptedBytes = mediaStore.readEncryptedBytes(entity.id) ?: run {
+                        messageDao.updateStatus(entity.id, MessageStatus.FAILED.name, 0f)
+                        _lastSendError.value = "Encrypted media file missing locally."
+                        return
+                    }
+                    val uploadResult = storageClient.uploadEncryptedObject(
+                        objectPath = payload.mediaObjectPath,
+                        encryptedBytes = encryptedBytes,
+                        firebaseIdToken = token,
+                        onProgress = { progress ->
+                            scope.launch {
+                                messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, progress)
+                            }
+                        }
+                    )
+                    if (uploadResult.isFailure) {
+                        val errMsg = uploadResult.exceptionOrNull()?.message ?: "Media upload failed."
+                        _lastSendError.value = "Media upload failed: $errMsg"
+                        messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
+                        return
+                    }
+                }
+                val cfSend = runCatching {
+                    val ct = historyCrypto.encrypt(payload.toJsonString(), entity.id)
+                    cfChatClient.sendMessage(entity.id, myUid, payload.type.name, entity.timestamp, ct, token).getOrThrow()
+                }
+                if (cfSend.isSuccess) {
+                    _lastSendError.value = null
+                    messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
+                    pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
+                        Log.w(TAG, err.message ?: "Push trigger failed")
+                    }
+                    return
+                }
+            }
+        }
 
         // Use cached partner presence from our live listener (0 extra Firestore .get() reads per message!)
         val cachedPartner = _partnerPresence.value
@@ -1940,6 +2197,7 @@ class ChatRepository(
         private const val KEY_PARTNER_PUBKEY = "partner_pubkey_b64"
         private const val KEY_MY_NAME = "my_display_name"
         private const val KEY_MY_PHOTO = "my_photo_b64"
+        private const val KEY_CF_LAST_SYNC = "cf_d1_last_sync_ms"
         private const val TYPING_THROTTLE_MS = 8_000L
         private const val ONLINE_THROTTLE_MS = 300_000L // 5 min
     }

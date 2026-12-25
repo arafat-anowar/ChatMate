@@ -28,7 +28,52 @@ const LINK_INIT_WINDOW_MS = 60_000;
 const LINK_INIT_MAX_PER_IP = 15;
 
 let jwksCache = { keys: null, expiresAt: 0 };
+let d1SchemaReady = false;
 const linkInitRateMap = new Map();
+
+async function ensureD1Schema(db) {
+  if (d1SchemaReady || !db) return;
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS messages (
+      id TEXT PRIMARY KEY,
+      sender_uid TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'TEXT',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'SENT',
+      ciphertext TEXT NOT NULL
+    )`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_updated ON messages(updated_at)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS presence (
+      uid TEXT PRIMARY KEY,
+      online INTEGER NOT NULL DEFAULT 0,
+      last_seen INTEGER NOT NULL DEFAULT 0,
+      typing INTEGER NOT NULL DEFAULT 0,
+      typing_at INTEGER NOT NULL DEFAULT 0,
+      display_name TEXT,
+      photo_base64 TEXT,
+      updated_at INTEGER NOT NULL
+    )`),
+  ]);
+  d1SchemaReady = true;
+}
+
+function getPartnerUid(callerUid, env) {
+  if (callerUid === env.ALLOWED_UID_A) return env.ALLOWED_UID_B || '';
+  if (callerUid === env.ALLOWED_UID_B) return env.ALLOWED_UID_A || '';
+  return '';
+}
+
+function isAllowedUidValue(uid, env) {
+  return Boolean(uid && (uid === env.ALLOWED_UID_A || uid === env.ALLOWED_UID_B));
+}
 
 function checkLinkInitRateLimit(ip) {
   const now = Date.now();
@@ -219,10 +264,239 @@ export default {
           ok: true,
           service: 'chatmate-r2',
           qrLinkReady: Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON),
+          d1Ready: Boolean(env.CHAT_DB),
         },
         200,
         cors
       );
+    }
+
+    // ---- Cloudflare D1 Chat Sync API (5M reads/day · 100K writes/day · 5 GB FREE) ----
+    if (url.pathname.startsWith('/api/')) {
+      if (!env.CHAT_DB) {
+        return jsonResp({ error: 'D1 binding CHAT_DB is not configured on Worker' }, 503, cors);
+      }
+      const authHeader = request.headers.get('Authorization') || '';
+      if (!authHeader.startsWith('Bearer ')) {
+        return jsonResp({ error: 'Missing Authorization Bearer token' }, 401, cors);
+      }
+      let callerUid;
+      try {
+        callerUid = await verifyFirebaseToken(authHeader.slice('Bearer '.length).trim(), env);
+      } catch (err) {
+        return jsonResp({ error: err instanceof Error ? err.message : 'Unauthorized' }, 403, cors);
+      }
+      await ensureD1Schema(env.CHAT_DB);
+      const db = env.CHAT_DB;
+      const now = Date.now();
+
+      // GET /api/messages/meta?key=_meta|_archive
+      if (url.pathname === '/api/messages/meta' && request.method === 'GET') {
+        const key = String(url.searchParams.get('key') || '').trim();
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(key)) {
+          return jsonResp({ error: 'Invalid meta key' }, 400, cors);
+        }
+        const row = await db.prepare('SELECT key, value, updated_at FROM meta WHERE key = ?').bind(key).first();
+        if (!row) return jsonResp({ exists: false }, 200, cors);
+        return jsonResp({ exists: true, key: row.key, value: row.value, updatedAt: row.updated_at }, 200, cors);
+      }
+
+      // PUT /api/messages/meta
+      if (url.pathname === '/api/messages/meta' && (request.method === 'PUT' || request.method === 'POST')) {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const key = String(body.key || '').trim();
+        const value = String(body.value || '');
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(key) || !value || value.length > 900000) {
+          return jsonResp({ error: 'Invalid meta payload' }, 400, cors);
+        }
+        await db.prepare(
+          'INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+        ).bind(key, value, now).run();
+        return jsonResp({ ok: true, updatedAt: now }, 200, cors);
+      }
+
+      // POST /api/messages/send
+      if (url.pathname === '/api/messages/send' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const id = String(body.id || '').trim();
+        const senderUid = String(body.senderUid || callerUid).trim();
+        const type = String(body.type || 'TEXT').trim().slice(0, 16);
+        const createdAt = Number(body.createdAt || now);
+        const ciphertext = String(body.ciphertext || '');
+        if (!id || id.length > 128 || id.includes('/') || !isAllowedUidValue(senderUid, env) || !ciphertext || ciphertext.length > 900000) {
+          return jsonResp({ error: 'Invalid message payload' }, 400, cors);
+        }
+        await db.prepare(
+          `INSERT INTO messages (id, sender_uid, type, created_at, updated_at, is_deleted, status, ciphertext)
+           VALUES (?, ?, ?, ?, ?, 0, 'SENT', ?)
+           ON CONFLICT(id) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at, type = excluded.type
+           WHERE messages.is_deleted = 0`
+        ).bind(id, senderUid, type, createdAt, now, ciphertext).run();
+        return jsonResp({ ok: true, id, updatedAt: now }, 200, cors);
+      }
+
+      // POST /api/messages/batch (up to 500 E2EE messages in 1 fast SQLite transaction!)
+      if (url.pathname === '/api/messages/batch' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const items = Array.isArray(body.messages) ? body.messages : [];
+        if (items.length === 0 || items.length > 500) {
+          return jsonResp({ error: 'messages must be an array of 1..500 items' }, 400, cors);
+        }
+        const stmts = [];
+        for (const m of items) {
+          const id = String(m.id || '').trim();
+          const senderUid = String(m.senderUid || callerUid).trim();
+          const type = String(m.type || 'TEXT').trim().slice(0, 16);
+          const createdAt = Number(m.createdAt || now);
+          const ciphertext = String(m.ciphertext || '');
+          if (!id || id.length > 128 || id.includes('/') || !isAllowedUidValue(senderUid, env) || !ciphertext || ciphertext.length > 900000) {
+            continue;
+          }
+          stmts.push(
+            db.prepare(
+              `INSERT INTO messages (id, sender_uid, type, created_at, updated_at, is_deleted, status, ciphertext)
+               VALUES (?, ?, ?, ?, ?, 0, 'SENT', ?)
+               ON CONFLICT(id) DO NOTHING`
+            ).bind(id, senderUid, type, createdAt, now, ciphertext)
+          );
+        }
+        if (stmts.length > 0) await db.batch(stmts);
+        return jsonResp({ ok: true, inserted: stmts.length, updatedAt: now }, 200, cors);
+      }
+
+      // GET /api/messages/sync?since=<ms>&limit=<n>
+      if (url.pathname === '/api/messages/sync' && request.method === 'GET') {
+        const since = Math.max(0, Number(url.searchParams.get('since') || 0));
+        const lim = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 500)));
+        const res = since > 0
+          ? await db.prepare(
+              'SELECT id, sender_uid, type, created_at, updated_at, is_deleted, status, ciphertext FROM messages WHERE updated_at > ? ORDER BY updated_at ASC LIMIT ?'
+            ).bind(since, lim).all()
+          : await db.prepare(
+              'SELECT id, sender_uid, type, created_at, updated_at, is_deleted, status, ciphertext FROM messages ORDER BY updated_at DESC LIMIT ?'
+            ).bind(lim).all();
+        const rows = (res.results || []).map((r) => ({
+          id: r.id,
+          senderUid: r.sender_uid,
+          type: r.type,
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+          isDeleted: Boolean(r.is_deleted),
+          status: r.status,
+          ciphertext: r.ciphertext,
+        }));
+        return jsonResp({ ok: true, messages: rows, serverTime: now }, 200, cors);
+      }
+
+      // POST /api/messages/status (batch mark DELIVERED or SEEN)
+      if (url.pathname === '/api/messages/status' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const status = body.status === 'SEEN' ? 'SEEN' : body.status === 'DELIVERED' ? 'DELIVERED' : '';
+        const ids = Array.isArray(body.ids) ? body.ids.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 128).slice(0, 200) : [];
+        if (!status || ids.length === 0) {
+          return jsonResp({ error: 'Invalid status payload' }, 400, cors);
+        }
+        const stmts = ids.map((id) =>
+          status === 'SEEN'
+            ? db.prepare("UPDATE messages SET status = 'SEEN', updated_at = ? WHERE id = ? AND status != 'DELETED' AND status != 'SEEN'").bind(now, id)
+            : db.prepare("UPDATE messages SET status = 'DELIVERED', updated_at = ? WHERE id = ? AND status = 'SENT'").bind(now, id)
+        );
+        await db.batch(stmts);
+        return jsonResp({ ok: true, updatedAt: now }, 200, cors);
+      }
+
+      // POST /api/messages/delete (owner-only soft-delete so all devices remove it!)
+      if (url.pathname === '/api/messages/delete' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const id = String(body.id || '').trim();
+        if (!id || id.length > 128) {
+          return jsonResp({ error: 'Invalid message id' }, 400, cors);
+        }
+        const existing = await db.prepare('SELECT sender_uid FROM messages WHERE id = ?').bind(id).first();
+        if (existing && existing.sender_uid !== callerUid) {
+          return jsonResp({ error: 'Only sender can unsend this message' }, 403, cors);
+        }
+        if (existing) {
+          await db.prepare("UPDATE messages SET is_deleted = 1, status = 'DELETED', ciphertext = '{}', updated_at = ? WHERE id = ?").bind(now, id).run();
+        }
+        return jsonResp({ ok: true, updatedAt: now }, 200, cors);
+      }
+
+      // POST /api/presence (update own online/typing + return partner presence in 1 round trip!)
+      if (url.pathname === '/api/presence' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { body = {}; }
+        const online = body.online === true ? 1 : body.online === false ? 0 : null;
+        const typing = body.typing === true ? 1 : body.typing === false ? 0 : null;
+        const existing = await db.prepare('SELECT * FROM presence WHERE uid = ?').bind(callerUid).first();
+        const nextOnline = online !== null ? online : (existing?.online ?? 1);
+        const nextLastSeen = now;
+        const nextTyping = typing !== null ? typing : (existing?.typing ?? 0);
+        const nextTypingAt = typing === 1 ? now : (typing === 0 ? 0 : (existing?.typing_at ?? 0));
+        const nextName = typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 48) : (existing?.display_name ?? null);
+        const nextPhoto = typeof body.photoBase64 === 'string' && body.photoBase64.length < 150000 ? body.photoBase64 : (existing?.photo_base64 ?? null);
+
+        await db.prepare(
+          `INSERT INTO presence (uid, online, last_seen, typing, typing_at, display_name, photo_base64, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(uid) DO UPDATE SET
+             online = excluded.online,
+             last_seen = excluded.last_seen,
+             typing = excluded.typing,
+             typing_at = excluded.typing_at,
+             display_name = excluded.display_name,
+             photo_base64 = excluded.photo_base64,
+             updated_at = excluded.updated_at`
+        ).bind(callerUid, nextOnline, nextLastSeen, nextTyping, nextTypingAt, nextName, nextPhoto, now).run();
+
+        const pUid = getPartnerUid(callerUid, env);
+        const pRow = pUid ? await db.prepare('SELECT * FROM presence WHERE uid = ?').bind(pUid).first() : null;
+        return jsonResp(
+          {
+            ok: true,
+            serverTime: now,
+            partner: pRow ? {
+              online: Boolean(pRow.online) && (now - Number(pRow.last_seen || 0)) < 120_000,
+              lastSeen: Number(pRow.last_seen || 0),
+              typing: Boolean(pRow.typing) && (now - Number(pRow.typing_at || 0)) < 9_000,
+              typingAt: Number(pRow.typing_at || 0),
+              displayName: pRow.display_name || undefined,
+              photoBase64: pRow.photo_base64 || undefined,
+            } : null,
+          },
+          200,
+          cors
+        );
+      }
+
+      // GET /api/presence
+      if (url.pathname === '/api/presence' && request.method === 'GET') {
+        const pUid = getPartnerUid(callerUid, env);
+        const pRow = pUid ? await db.prepare('SELECT * FROM presence WHERE uid = ?').bind(pUid).first() : null;
+        return jsonResp(
+          {
+            ok: true,
+            serverTime: now,
+            partner: pRow ? {
+              online: Boolean(pRow.online) && (now - Number(pRow.last_seen || 0)) < 120_000,
+              lastSeen: Number(pRow.last_seen || 0),
+              typing: Boolean(pRow.typing) && (now - Number(pRow.typing_at || 0)) < 9_000,
+              typingAt: Number(pRow.typing_at || 0),
+              displayName: pRow.display_name || undefined,
+              photoBase64: pRow.photo_base64 || undefined,
+            } : null,
+          },
+          200,
+          cors
+        );
+      }
+
+      return jsonResp({ error: 'Unknown API route' }, 404, cors);
     }
 
     // ---- WhatsApp-style QR Linked-Device endpoints ----

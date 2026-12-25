@@ -51,6 +51,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.screens.QrScannerActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.ChatMate" />
+
         <service
             android:name=".service.ChatMateMessagingService"
             android:exported="false">

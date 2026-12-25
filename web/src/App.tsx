@@ -8,7 +8,7 @@ import {
   updatePassword,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, limit, onSnapshot, orderBy, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { auth, db } from './lib/firebase';
 import { isAllowedUser, isUidAllowlistConfigured, myFallbackNameFor, partnerNameFor, partnerUidFor } from './config';
 import { clearAllMessages, getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
@@ -45,6 +45,20 @@ import {
   setLastHistorySyncMs,
 } from './lib/historyCrypto';
 import { convertInstagramBundleToMessages, parseInstagramExportFiles } from './lib/instagramImport';
+import {
+  cfDeleteMessage,
+  cfGetMeta,
+  cfGetPresence,
+  cfPostPresence,
+  cfPutMeta,
+  cfSendBatch,
+  cfSendMessage,
+  cfSyncMessages,
+  cfUpdateStatus,
+  checkCloudflareD1Ready,
+  getCfLastSyncMs,
+  setCfLastSyncMs,
+} from './lib/cfApi';
 import { LoginScreen } from './components/LoginScreen';
 import { LockScreen } from './components/LockScreen';
 import { ChatView } from './components/ChatView';
@@ -79,6 +93,148 @@ export const App: React.FC = () => {
   const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostics | null>(null);
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
   const [historyKey, setHistoryKey] = useState<string | null>(() => getSavedHistoryKeyBase64());
+  const [cfD1Ready, setCfD1Ready] = useState(false);
+
+  useEffect(() => {
+    if (!uid || isDemoMode) return;
+    let active = true;
+    void checkCloudflareD1Ready(true).then((ready) => {
+      if (active) setCfD1Ready(ready);
+    });
+    return () => { active = false; };
+  }, [uid, isDemoMode]);
+
+  // Cloudflare D1 live delta sync + presence loop (5M reads/day, 100K writes/day FREE — 0 Firestore usage!)
+  useEffect(() => {
+    if (!uid || !cfD1Ready || !historyKey || isDemoMode) return;
+    let stopped = false;
+    const poll = async () => {
+      if (stopped || document.hidden) return;
+      try {
+        const token = await auth?.currentUser?.getIdToken(false);
+        if (!token) return;
+        const since = getCfLastSyncMs();
+        const syncRes = await cfSyncMessages(since, token, 500);
+        if (stopped) return;
+        if (syncRes.messages.length > 0) {
+          let maxUpd = since;
+          const toPut: StoredMessage[] = [];
+          const deliveredIds: string[] = [];
+          for (const row of syncRes.messages) {
+            if (row.updatedAt > maxUpd) maxUpd = row.updatedAt;
+            if (row.isDeleted) {
+              await markMessageDeleted(row.id).catch(() => undefined);
+              toPut.push({
+                id: row.id,
+                senderUid: row.senderUid,
+                type: (row.type as StoredMessage['type']) || 'TEXT',
+                timestamp: row.createdAt || row.updatedAt,
+                status: 'DELETED',
+                isDeleted: true,
+                expiresAt: (row.createdAt || Date.now()) + 7 * 24 * 60 * 60 * 1000,
+                text: '',
+              });
+              continue;
+            }
+            try {
+              const plain = await decryptHistoryPayload(row.ciphertext, row.id, historyKey);
+              const payload = JSON.parse(plain) as {
+                t?: string;
+                body?: string;
+                fn?: string;
+                mt?: string;
+                sz?: number;
+                dur?: number;
+                mp?: string;
+                mk?: string;
+                th?: string;
+                rt?: ReplyReference;
+              };
+              const isMine = row.senderUid === uid;
+              const status: StoredMessage['status'] =
+                row.status === 'SEEN' ? 'SEEN' : row.status === 'DELIVERED' ? 'DELIVERED' : isMine ? 'SENT' : 'DELIVERED';
+              if (!isMine && row.status === 'SENT') deliveredIds.push(row.id);
+              const prev = messagesRef.current.find((m) => m.id === row.id);
+              let mediaDataUrl = prev?.mediaDataUrl;
+              if (!mediaDataUrl && payload.mp && payload.mk) {
+                try {
+                  const encBytes = await downloadEncryptedMedia(payload.mp, token);
+                  const plainBytes = await decryptMediaBytes(encBytes, payload.mk, row.id);
+                  const rawMime = (payload.mt || 'application/octet-stream').toLowerCase();
+                  const safeMime =
+                    rawMime.includes('html') || rawMime.includes('svg') || rawMime.includes('javascript')
+                      ? 'application/octet-stream'
+                      : rawMime;
+                  const ab = plainBytes.buffer.slice(plainBytes.byteOffset, plainBytes.byteOffset + plainBytes.byteLength) as ArrayBuffer;
+                  const blob = new Blob([ab], { type: safeMime });
+                  mediaDataUrl = await new Promise<string>((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(String(reader.result));
+                    reader.onerror = () => reject(reader.error);
+                    reader.readAsDataURL(blob);
+                  });
+                } catch {
+                  // Keep thumbnail/placeholder if media fetch fails transiently
+                }
+              }
+              toPut.push({
+                id: row.id,
+                senderUid: row.senderUid,
+                type: (payload.t as StoredMessage['type']) || 'TEXT',
+                timestamp: row.createdAt || row.updatedAt,
+                status,
+                isDeleted: false,
+                expiresAt: (row.createdAt || Date.now()) + 7 * 24 * 60 * 60 * 1000,
+                text: payload.body || '',
+                fileName: payload.fn ?? prev?.fileName,
+                mimeType: payload.mt ?? prev?.mimeType,
+                sizeBytes: payload.sz ?? prev?.sizeBytes,
+                durationMs: payload.dur ?? prev?.durationMs,
+                mediaObjectPath: payload.mp ?? prev?.mediaObjectPath,
+                thumbnailBase64: payload.th ?? prev?.thumbnailBase64,
+                mediaDataUrl,
+                replyTo: payload.rt ?? prev?.replyTo,
+              });
+            } catch {
+              // Skip unreadable row
+            }
+          }
+          if (toPut.length > 0) {
+            await putMessages(toPut);
+            setMessages(await getAllMessages());
+          }
+          if (deliveredIds.length > 0) {
+            void cfUpdateStatus(deliveredIds, 'DELIVERED', token).catch(() => undefined);
+          }
+          if (maxUpd > since) setCfLastSyncMs(maxUpd);
+        }
+        // Presence: mostly GET (1 read), POST heartbeat at most once per 45s to keep D1 writes tiny
+        const now = Date.now();
+        const pRes = now - lastCfPresenceBeatRef.current >= 45_000
+          ? ((lastCfPresenceBeatRef.current = now), await cfPostPresence({ online: true }, token).catch(() => null))
+          : await cfGetPresence(token).catch(() => null);
+        if (pRes?.partner && !stopped) {
+          setPartnerPresence((prev) => ({
+            ...prev,
+            online: pRes.partner!.online,
+            lastSeen: pRes.partner!.lastSeen || prev.lastSeen,
+            typing: pRes.partner!.typing,
+            typingAt: pRes.partner!.typingAt,
+            displayName: pRes.partner!.displayName || prev.displayName,
+            photoBase64: pRes.partner!.photoBase64 || prev.photoBase64,
+          }));
+        }
+      } catch {
+        // Retry softly on next tick
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 3500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [uid, cfD1Ready, historyKey, isDemoMode]);
   const [showRestorePrompt, setShowRestorePrompt] = useState(false);
   const [restorePromptDismissed, setRestorePromptDismissed] = useState(false);
   const [restorePromptInput, setRestorePromptInput] = useState('');
@@ -90,6 +246,7 @@ export const App: React.FC = () => {
   const lastTypingSentRef = useRef(0);
   const lastOnlineSentRef = useRef(0);
   const lastOnlineValRef = useRef<boolean | null>(null);
+  const lastCfPresenceBeatRef = useRef(0);
   const typingIdleTimerRef = useRef<number | null>(null);
   const partnerTypingClearTimerRef = useRef<number | null>(null);
   const inFlightPendingIdsRef = useRef<Set<string>>(new Set());
@@ -132,10 +289,22 @@ export const App: React.FC = () => {
 
   // Online/lastSeen: update strictly on foreground/background changes and at most once per minute
   const setPresence = useCallback(async (currentUid: string, online: boolean, typing: boolean) => {
-    if (!db) return;
     const now = Date.now();
     const stateChanged = lastOnlineValRef.current !== online;
     const cooledDown = now - lastOnlineSentRef.current >= 300_000; // 5 min
+    if (cfD1Ready) {
+      if (!stateChanged && !cooledDown && typing === typingActiveRef.current) return;
+      lastOnlineValRef.current = online;
+      lastOnlineSentRef.current = now;
+      lastCfPresenceBeatRef.current = now;
+      typingActiveRef.current = online && typing;
+      const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+      if (token) {
+        await cfPostPresence({ online, typing: online ? typing : false }, token).catch(() => undefined);
+      }
+      return;
+    }
+    if (!db) return;
     if (!stateChanged && !cooledDown) return;
     lastOnlineValRef.current = online;
     lastOnlineSentRef.current = now;
@@ -155,16 +324,23 @@ export const App: React.FC = () => {
     } catch {
       // Ignore transient offline errors
     }
-  }, []);
+  }, [cfD1Ready]);
 
-  // Typing indicator: field-only update on users/{uid}, throttled to at most once per 3 seconds
+  // Typing indicator: field-only update on Cloudflare D1 (or users/{uid}), throttled to at most once per 8 seconds
   const setTypingOnly = useCallback(async (currentUid: string, typing: boolean) => {
-    if (!db) return;
     const now = Date.now();
     if (typing && typingActiveRef.current && now - lastTypingSentRef.current < 8_000) return;
     if (!typing && !typingActiveRef.current) return;
     typingActiveRef.current = typing;
     lastTypingSentRef.current = now;
+    if (cfD1Ready) {
+      const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+      if (token) {
+        await cfPostPresence({ typing }, token).catch(() => undefined);
+      }
+      return;
+    }
+    if (!db) return;
     try {
       await setDoc(
         doc(db, 'users', currentUid),
@@ -175,7 +351,7 @@ export const App: React.FC = () => {
     } catch {
       // Ignore transient offline errors
     }
-  }, []);
+  }, [cfD1Ready]);
 
   // Online/offline watcher
   useEffect(() => {
@@ -882,17 +1058,17 @@ export const App: React.FC = () => {
     return { ok: false, reason: `Send failed: ${errText}` };
   }, [uid, partnerPresence]);
 
-  // Option B: Incremental E2EE Cloud History sync listener (history/{messageId})
+  // Option B: Incremental E2EE Cloud History sync listener (skipped once Cloudflare D1 is active!)
   useEffect(() => {
-    if (!uid || !db || !historyKey || isDemoMode) return;
+    if (!uid || !db || !historyKey || isDemoMode || cfD1Ready) return;
     const firestoreDb = db;
     let cancelled = false;
     const lastSync = getLastHistorySyncMs();
 
     const historyQuery =
       lastSync > 0
-        ? query(collection(firestoreDb, 'history'), where('updatedAt', '>', lastSync))
-        : query(collection(firestoreDb, 'history'));
+        ? query(collection(firestoreDb, 'history'), where('updatedAt', '>', lastSync), orderBy('updatedAt', 'asc'), limit(300))
+        : query(collection(firestoreDb, 'history'), orderBy('updatedAt', 'desc'), limit(200));
 
     const unsubHistory = onSnapshot(historyQuery, async (snap) => {
       const changes = snap.docChanges().filter((c) => c.type === 'added' || c.type === 'modified');
@@ -978,15 +1154,29 @@ export const App: React.FC = () => {
       cancelled = true;
       unsubHistory();
     };
-  }, [uid, historyKey, isDemoMode]);
+  }, [uid, historyKey, isDemoMode, cfD1Ready]);
 
   const writeSingleHistoryDoc = useCallback(async (
     msg: StoredMessage,
     payloadJson: string
   ): Promise<boolean> => {
-    if (!uid || !db || !historyKey || isDemoMode) return false;
+    if (!uid || !historyKey || isDemoMode) return false;
     try {
       const ct = await encryptHistoryPayload(payloadJson, msg.id, historyKey);
+      if (cfD1Ready) {
+        const token = await auth?.currentUser?.getIdToken(false);
+        if (token) {
+          await cfSendMessage({
+            id: msg.id,
+            senderUid: msg.senderUid,
+            type: msg.type,
+            createdAt: msg.timestamp,
+            ciphertext: ct,
+          }, token);
+          return true;
+        }
+      }
+      if (!db) return false;
       await setDoc(doc(db, 'history', msg.id), {
         id: msg.id,
         senderUid: msg.senderUid,
@@ -999,10 +1189,10 @@ export const App: React.FC = () => {
       recordFirestoreWrites(1);
       return true;
     } catch (err) {
-      console.warn('[ChatMate] History write failed (check Firestore rules):', err);
+      console.warn('[ChatMate] Cloud message write failed:', err);
       return false;
     }
-  }, [uid, historyKey, isDemoMode]);
+  }, [uid, historyKey, isDemoMode, cfD1Ready]);
 
   const uploadMessagesToR2Archive = useCallback(async (
     list: StoredMessage[],
@@ -1053,23 +1243,26 @@ export const App: React.FC = () => {
       onProgress?.(`Uploading to R2… ${Math.round(frac * 100)}%`);
     });
 
-    // Read existing archive list (1 read) and append new archive pointer (1 write)
+    // Read existing archive list and append new archive pointer (Cloudflare D1 when ready, else Firestore)
     onProgress?.('Updating encrypted archive pointer…');
-    const archRef = doc(db, 'history', HISTORY_ARCHIVE_ID);
-    const existingSnap = await getDoc(archRef);
-    recordFirestoreReads(1);
+    let existingCt = '';
+    if (cfD1Ready) {
+      const meta = await cfGetMeta(HISTORY_ARCHIVE_ID, token).catch(() => ({ exists: false, value: '' }));
+      existingCt = meta.value || '';
+    } else if (db) {
+      const existingSnap = await getDoc(doc(db, 'history', HISTORY_ARCHIVE_ID));
+      recordFirestoreReads(1);
+      existingCt = existingSnap.exists() ? String(existingSnap.data().ciphertext || '') : '';
+    }
     let archives: Array<{ archiveId: string; objectPath: string; count: number; createdAt: number }> = [];
-    if (existingSnap.exists()) {
-      const oldCt = String(existingSnap.data().ciphertext || '');
-      if (oldCt) {
-        try {
-          const parsed = JSON.parse(await decryptHistoryPayload(oldCt, HISTORY_ARCHIVE_ID, historyKey)) as {
-            archives?: typeof archives;
-          };
-          if (Array.isArray(parsed.archives)) archives = parsed.archives;
-        } catch {
-          // Keep fresh list if old pointer was unreadable
-        }
+    if (existingCt) {
+      try {
+        const parsed = JSON.parse(await decryptHistoryPayload(existingCt, HISTORY_ARCHIVE_ID, historyKey)) as {
+          archives?: typeof archives;
+        };
+        if (Array.isArray(parsed.archives)) archives = parsed.archives;
+      } catch {
+        // Keep fresh list if old pointer was unreadable
       }
     }
     const now = Date.now();
@@ -1077,18 +1270,22 @@ export const App: React.FC = () => {
     if (archives.length > 50) archives = archives.slice(archives.length - 50);
 
     const ptrCt = await encryptHistoryPayload(JSON.stringify({ archives }), HISTORY_ARCHIVE_ID, historyKey);
-    await setDoc(archRef, {
-      id: HISTORY_ARCHIVE_ID,
-      senderUid: uid,
-      type: 'ARCHIVE',
-      createdAt: now,
-      updatedAt: now,
-      isDeleted: false,
-      ciphertext: ptrCt,
-    });
-    recordFirestoreWrites(1);
+    if (cfD1Ready) {
+      await cfPutMeta(HISTORY_ARCHIVE_ID, ptrCt, token);
+    } else if (db) {
+      await setDoc(doc(db, 'history', HISTORY_ARCHIVE_ID), {
+        id: HISTORY_ARCHIVE_ID,
+        senderUid: uid,
+        type: 'ARCHIVE',
+        createdAt: now,
+        updatedAt: now,
+        isDeleted: false,
+        ciphertext: ptrCt,
+      });
+      recordFirestoreWrites(1);
+    }
     return { count: items.length, bytes: encryptedBytes.byteLength };
-  }, [uid, historyKey, isDemoMode]);
+  }, [uid, historyKey, isDemoMode, cfD1Ready]);
 
   const restoreMessagesFromR2Archive = useCallback(async (
     onProgress?: (label: string) => void,
@@ -1096,21 +1293,30 @@ export const App: React.FC = () => {
     allowMissing?: boolean
   ): Promise<number> => {
     const activeKey = overrideKey || historyKey;
-    if (!uid || !db || !activeKey || isDemoMode) {
+    if (!uid || !activeKey || isDemoMode) {
       throw new Error('Enable Cloud History Sync passphrase first.');
     }
     if (!isR2Configured()) {
       if (allowMissing) return 0;
       throw new Error('Cloudflare R2 is not configured (add VITE_R2_WORKER_URL).');
     }
+    const token = await auth?.currentUser?.getIdToken(false);
+    if (!token) throw new Error('Auth token unavailable. Sign in again.');
+
     onProgress?.('Reading archive index…');
-    const archSnap = await getDoc(doc(db, 'history', HISTORY_ARCHIVE_ID));
-    recordFirestoreReads(1);
-    if (!archSnap.exists()) {
+    let ct = '';
+    if (cfD1Ready) {
+      const meta = await cfGetMeta(HISTORY_ARCHIVE_ID, token).catch(() => ({ exists: false, value: '' }));
+      ct = meta.value || '';
+    } else if (db) {
+      const archSnap = await getDoc(doc(db, 'history', HISTORY_ARCHIVE_ID));
+      recordFirestoreReads(1);
+      ct = archSnap.exists() ? String(archSnap.data().ciphertext || '') : '';
+    }
+    if (!ct) {
       if (allowMissing) return 0;
       throw new Error('No R2 history archive found yet.');
     }
-    const ct = String(archSnap.data().ciphertext || '');
     const parsed = JSON.parse(await decryptHistoryPayload(ct, HISTORY_ARCHIVE_ID, activeKey)) as {
       archives?: Array<{ archiveId: string; objectPath: string; count: number; createdAt: number }>;
     };
@@ -1119,9 +1325,6 @@ export const App: React.FC = () => {
       if (allowMissing) return 0;
       throw new Error('R2 history archive list is empty.');
     }
-
-    const token = await auth?.currentUser?.getIdToken(false);
-    if (!token) throw new Error('Auth token unavailable. Sign in again.');
 
     const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
     let totalRestored = 0;
@@ -1164,7 +1367,7 @@ export const App: React.FC = () => {
     }
     setMessages(await getAllMessages());
     return totalRestored;
-  }, [uid, historyKey, isDemoMode]);
+  }, [uid, historyKey, isDemoMode, cfD1Ready]);
 
   const handleQrLinked = useCallback(async (
     linkedUid: string,
@@ -1195,7 +1398,7 @@ export const App: React.FC = () => {
   ): Promise<number> => {
     const activeKey = overrideKey || historyKey;
     const pUid = uid ? partnerUidFor(uid) : null;
-    if (!uid || !db || !activeKey || isDemoMode) {
+    if (!uid || (!db && !cfD1Ready) || !activeKey || isDemoMode) {
       throw new Error('Enable Cloud History Sync passphrase first.');
     }
     const allowedSenders = new Set([uid, pUid].filter(Boolean) as string[]);
@@ -1240,11 +1443,51 @@ export const App: React.FC = () => {
 
     for (let i = 0; i < pending.length; i += CHUNK) {
       const slice = pending.slice(i, i + CHUNK);
-      const batch = writeBatch(db);
       const batchIds: string[] = [];
       let maxCtLen = 0;
       let badSenderCount = 0;
 
+      if (cfD1Ready) {
+        const token = await auth?.currentUser?.getIdToken(false);
+        if (!token) throw new Error('Auth token unavailable.');
+        const cfPayload: Array<{ id: string; senderUid: string; type: string; createdAt: number; ciphertext: string }> = [];
+        for (const m of slice) {
+          if (!allowedSenders.has(m.senderUid) || !m.id || m.id.includes('/')) {
+            badSenderCount++;
+            skipped++;
+            processed++;
+            continue;
+          }
+          const payloadObj: Record<string, unknown> = { t: m.type };
+          if (m.text) payloadObj.body = m.text;
+          if (m.fileName) payloadObj.fn = m.fileName;
+          if (m.mimeType) payloadObj.mt = m.mimeType;
+          if (m.sizeBytes) payloadObj.sz = m.sizeBytes;
+          if (m.durationMs) payloadObj.dur = m.durationMs;
+          if (m.replyTo) payloadObj.rt = m.replyTo;
+          const ct = await encryptHistoryPayload(JSON.stringify(payloadObj), m.id, activeKey);
+          if (ct.length > maxCtLen) maxCtLen = ct.length;
+          if (ct.length >= MAX_CT_LEN) {
+            skipped++;
+            processed++;
+            continue;
+          }
+          cfPayload.push({ id: m.id, senderUid: m.senderUid, type: m.type, createdAt: m.timestamp, ciphertext: ct });
+          batchIds.push(m.id);
+        }
+        if (cfPayload.length > 0) {
+          await cfSendBatch(cfPayload, token);
+          for (const id of batchIds) uploadedSet.add(id);
+          persistUploadedSet();
+          newlyUploaded += batchIds.length;
+          processed += batchIds.length;
+        }
+        onProgress?.(processed, total);
+        continue;
+      }
+
+      if (!db) throw new Error('Database not initialized.');
+      const batch = writeBatch(db);
       for (const m of slice) {
         if (!allowedSenders.has(m.senderUid) || !m.id || m.id.includes('/')) {
           badSenderCount++;
@@ -1262,7 +1505,6 @@ export const App: React.FC = () => {
         const ct = await encryptHistoryPayload(JSON.stringify(payloadObj), m.id, activeKey);
         if (ct.length > maxCtLen) maxCtLen = ct.length;
         if (ct.length >= MAX_CT_LEN) {
-          // Skip oversized single message so it never poisons the entire 400-doc batch
           skipped++;
           processed++;
           continue;
@@ -1299,12 +1541,36 @@ export const App: React.FC = () => {
       onProgress?.(processed, total);
     }
     return newlyUploaded;
-  }, [uid, historyKey, isDemoMode]);
+  }, [uid, historyKey, isDemoMode, cfD1Ready]);
 
   const enableHistorySyncWithPassphrase = useCallback(async (passphrase: string): Promise<string> => {
     const pUid = uid ? partnerUidFor(uid) : null;
-    if (!uid || !db || !pUid) throw new Error('Sign in first.');
+    if (!uid || !pUid) throw new Error('Sign in first.');
     const derived = await deriveHistoryKeyBase64(passphrase, uid, pUid);
+    if (cfD1Ready) {
+      const token = await auth?.currentUser?.getIdToken(false);
+      if (!token) throw new Error('Auth token unavailable.');
+      const meta = await cfGetMeta(HISTORY_CANARY_ID, token);
+      if (meta.exists && meta.value) {
+        try {
+          const plain = await decryptHistoryPayload(meta.value, HISTORY_CANARY_ID, derived);
+          if (plain !== HISTORY_CANARY_TEXT) throw new Error('Mismatch');
+        } catch {
+          throw new Error('Wrong Sync Passphrase — does not match existing cloud history.');
+        }
+      } else {
+        const ct = await encryptHistoryPayload(HISTORY_CANARY_TEXT, HISTORY_CANARY_ID, derived);
+        await cfPutMeta(HISTORY_CANARY_ID, ct, token);
+      }
+      saveHistoryKeyBase64(derived);
+      resetLastHistorySyncMs();
+      localStorage.removeItem('chatmate_cf_last_sync_ms');
+      setHistoryKey(derived);
+      setShowRestorePrompt(false);
+      showStatus('Cloudflare D1 Sync enabled! Syncing encrypted messages…');
+      return derived;
+    }
+    if (!db) throw new Error('Firebase is not initialized.');
     const metaRef = doc(db, 'history', HISTORY_CANARY_ID);
     const metaSnap = await getDoc(metaRef);
     recordFirestoreReads(1);
@@ -1335,15 +1601,24 @@ export const App: React.FC = () => {
     setShowRestorePrompt(false);
     showStatus('Cloud History Sync enabled! Syncing encrypted messages in the background…');
     return derived;
-  }, [uid]);
+  }, [uid, cfD1Ready]);
 
-  // Auto-prompt for Sync Passphrase on a new browser/device when cloud history exists (1 read)
+  // Auto-prompt for Sync Passphrase on a new browser/device when cloud history exists
   useEffect(() => {
-    if (!uid || !db || historyKey || isDemoMode || restorePromptDismissed) return;
+    if (!uid || historyKey || isDemoMode || restorePromptDismissed) return;
     let cancelled = false;
     void (async () => {
       try {
-        const snap = await getDoc(doc(db!, 'history', HISTORY_CANARY_ID));
+        if (cfD1Ready) {
+          const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+          if (token) {
+            const meta = await cfGetMeta(HISTORY_CANARY_ID, token);
+            if (!cancelled && meta.exists) setShowRestorePrompt(true);
+            return;
+          }
+        }
+        if (!db) return;
+        const snap = await getDoc(doc(db, 'history', HISTORY_CANARY_ID));
         recordFirestoreReads(1);
         if (!cancelled && snap.exists()) {
           setShowRestorePrompt(true);
@@ -1355,7 +1630,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [uid, historyKey, isDemoMode, restorePromptDismissed]);
+  }, [uid, historyKey, isDemoMode, restorePromptDismissed, cfD1Ready]);
 
   const handleSendMedia = async (media: PreparedWebMedia, replyTo?: ReplyReference) => {
     if (!uid) return;
@@ -1430,15 +1705,22 @@ export const App: React.FC = () => {
         ...(replyTo ? { rt: replyTo } : {}),
       });
 
-      const historyOk = await writeSingleHistoryDoc(localMsg, JSON.stringify({
-        t: media.type,
-        fn: media.fileName,
-        mt: media.mimeType,
-        sz: media.sizeBytes,
-        dur: media.durationMs,
-        ...(replyTo ? { rt: replyTo } : {}),
-      }));
-      const result = await dispatchRelayPayload(logicalId, media.type, payloadJson, now, expiresAt, objectPath);
+      const historyOk = await writeSingleHistoryDoc(
+        localMsg,
+        cfD1Ready
+          ? payloadJson
+          : JSON.stringify({
+              t: media.type,
+              fn: media.fileName,
+              mt: media.mimeType,
+              sz: media.sizeBytes,
+              dur: media.durationMs,
+              ...(replyTo ? { rt: replyTo } : {}),
+            })
+      );
+      const result = cfD1Ready && historyOk
+        ? { ok: true }
+        : await dispatchRelayPayload(logicalId, media.type, payloadJson, now, expiresAt, objectPath);
       const finalMsg: StoredMessage = {
         ...localMsg,
         status: result.ok || historyOk ? 'SENT' : 'PENDING',
@@ -1499,7 +1781,9 @@ export const App: React.FC = () => {
         ...(replyTo ? { rt: replyTo } : {}),
       });
       const historyOk = await writeSingleHistoryDoc(msg, payloadJson);
-      const result = await dispatchRelayPayload(logicalId, 'TEXT', payloadJson, now, expiresAt);
+      const result = cfD1Ready && historyOk
+        ? { ok: true }
+        : await dispatchRelayPayload(logicalId, 'TEXT', payloadJson, now, expiresAt);
       if (result.ok || historyOk) {
         const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
         await putMessage(sentMsg);
@@ -1578,9 +1862,17 @@ export const App: React.FC = () => {
     const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
     const updatedList = unseen.map((m) => ({ ...m, status: 'SEEN' as const }));
     await putMessages(updatedList).catch(() => undefined);
-    // Batch all unseen message IDs into ONE single event write per open
-    const eid = crypto.randomUUID();
+    // Batch all unseen message IDs into ONE request (Cloudflare D1 when ready, else Firestore)
     const ids = unseen.map((m) => m.id);
+    if (cfD1Ready) {
+      const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+      if (token) {
+        await cfUpdateStatus(ids, 'SEEN', token).catch(() => undefined);
+        return;
+      }
+    }
+    if (!db) return;
+    const eid = crypto.randomUUID();
     await setDoc(doc(db, 'events', eid), {
       id: eid,
       senderUid: uid,
@@ -1591,7 +1883,7 @@ export const App: React.FC = () => {
       createdAt: now,
       expiresAt,
     }).then(() => recordFirestoreWrites(1)).catch(() => undefined);
-  }, [uid, isDemoMode, isLocked, settingsOpen]);
+  }, [uid, isDemoMode, isLocked, settingsOpen, cfD1Ready]);
 
   useEffect(() => {
     void sendSeenReceipts();
@@ -1638,6 +1930,14 @@ export const App: React.FC = () => {
     );
     const pUid = uid ? partnerUidFor(uid) : null;
     if (!uid || !db || !pUid) return;
+    if (cfD1Ready) {
+      const token = await auth?.currentUser?.getIdToken(false).catch(() => null);
+      if (token) {
+        await cfDeleteMessage(id, token).catch(() => undefined);
+        return;
+      }
+    }
+    if (!db) return;
     if (historyKey) {
       void encryptHistoryPayload('{}', id, historyKey)
         .then((ct) =>
@@ -1845,6 +2145,11 @@ export const App: React.FC = () => {
 
       const q = getQuotaSnapshot();
       items.push({
+        label: 'Cloudflare D1 Chat Sync',
+        state: cfD1Ready ? 'ok' : 'warn',
+        detail: cfD1Ready ? 'Active (5M reads · 100K writes/day FREE)' : 'Using Firestore fallback (bind CHAT_DB on Worker)',
+      });
+      items.push({
         label: q.isWarning ? 'Firestore Quota WARNING (≥70%)' : 'Firestore Quota (Today)',
         state: q.isWarning ? 'error' : 'ok',
         detail: q.summaryLine,
@@ -1854,7 +2159,7 @@ export const App: React.FC = () => {
     } finally {
       setCheckingDiagnostics(false);
     }
-  }, [uid, isDemoMode, sendError]);
+  }, [uid, isDemoMode, sendError, cfD1Ready]);
 
   const cleanOldWebDevices = useCallback(async () => {
     if (!uid || !db || isDemoMode) return;

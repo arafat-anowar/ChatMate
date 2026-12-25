@@ -1,0 +1,261 @@
+package com.veylco.chatmate.data.remote
+
+import com.veylco.chatmate.config.AppConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class CfMessageRow(
+    val id: String,
+    val senderUid: String,
+    val type: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val isDeleted: Boolean,
+    val status: String,
+    val ciphertext: String
+)
+
+data class CfPartnerPresence(
+    val online: Boolean,
+    val lastSeen: Long,
+    val typing: Boolean,
+    val typingAt: Long,
+    val displayName: String?,
+    val photoBase64: String?
+)
+
+/**
+ * Cloudflare D1 E2EE chat sync client (replaces Firestore reads/writes when CHAT_DB is bound on Worker).
+ * Free Tier: 5M reads/day, 100K writes/day, 5 GB storage.
+ */
+class CloudflareChatClient(
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+) {
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+    @Volatile private var cachedD1Ready: Boolean? = null
+    @Volatile private var cachedAtMs: Long = 0L
+
+    suspend fun isD1Ready(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        if (!AppConfig.isR2Configured) return@withContext false
+        val now = System.currentTimeMillis()
+        if (!force && cachedD1Ready != null && (now - cachedAtMs) < 60_000L) {
+            return@withContext cachedD1Ready == true
+        }
+        runCatching {
+            val req = Request.Builder().url("${AppConfig.r2WorkerUrl}/health").get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching false
+                val obj = JSONObject(resp.body.string())
+                val ready = obj.optBoolean("d1Ready", false)
+                cachedD1Ready = ready
+                cachedAtMs = now
+                ready
+            }
+        }.getOrDefault(false)
+    }
+
+    suspend fun getMeta(key: String, idToken: String): Result<String?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/api/messages/meta?key=$key")
+                .addHeader("Authorization", "Bearer $idToken")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("CF meta read HTTP ${resp.code}")
+                val obj = JSONObject(resp.body.string())
+                if (obj.optBoolean("exists", false)) obj.optString("value").takeIf { it.isNotBlank() } else null
+            }
+        }
+    }
+
+    suspend fun putMeta(key: String, value: String, idToken: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().put("key", key).put("value", value).toString()
+            val req = Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/api/messages/meta")
+                .addHeader("Authorization", "Bearer $idToken")
+                .put(payload.toRequestBody(jsonType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("CF meta write HTTP ${resp.code}")
+            }
+        }
+    }
+
+    suspend fun sendMessage(
+        id: String,
+        senderUid: String,
+        type: String,
+        createdAt: Long,
+        ciphertext: String,
+        idToken: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("id", id)
+                put("senderUid", senderUid)
+                put("type", type)
+                put("createdAt", createdAt)
+                put("ciphertext", ciphertext)
+            }.toString()
+            val req = Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/api/messages/send")
+                .addHeader("Authorization", "Bearer $idToken")
+                .post(payload.toRequestBody(jsonType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("CF send HTTP ${resp.code}")
+                JSONObject(resp.body.string()).optLong("updatedAt", System.currentTimeMillis())
+            }
+        }
+    }
+
+    suspend fun syncMessages(sinceMs: Long, idToken: String, limit: Int = 500): Result<List<CfMessageRow>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/messages/sync?since=$sinceMs&limit=$limit")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF sync HTTP ${resp.code}")
+                    val obj = JSONObject(resp.body.string())
+                    val arr = obj.optJSONArray("messages") ?: JSONArray()
+                    buildList(arr.length()) {
+                        for (i in 0 until arr.length()) {
+                            val r = arr.getJSONObject(i)
+                            add(
+                                CfMessageRow(
+                                    id = r.optString("id"),
+                                    senderUid = r.optString("senderUid"),
+                                    type = r.optString("type", "TEXT"),
+                                    createdAt = r.optLong("createdAt", 0L),
+                                    updatedAt = r.optLong("updatedAt", 0L),
+                                    isDeleted = r.optBoolean("isDeleted", false),
+                                    status = r.optString("status", "SENT"),
+                                    ciphertext = r.optString("ciphertext", "")
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+    suspend fun updateStatus(ids: List<String>, status: String, idToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (ids.isEmpty()) return@runCatching
+                val payload = JSONObject()
+                    .put("status", status)
+                    .put("ids", JSONArray(ids))
+                    .toString()
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/messages/status")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF status HTTP ${resp.code}")
+                }
+            }
+        }
+
+    suspend fun deleteMessage(id: String, idToken: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().put("id", id).toString()
+            val req = Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/api/messages/delete")
+                .addHeader("Authorization", "Bearer $idToken")
+                .post(payload.toRequestBody(jsonType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("CF delete HTTP ${resp.code}")
+            }
+        }
+    }
+
+    suspend fun sendBatch(
+        items: List<JSONObject>,
+        idToken: String
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (items.isEmpty()) return@runCatching 0
+            val payload = JSONObject().put("messages", JSONArray(items)).toString()
+            val req = Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/api/messages/batch")
+                .addHeader("Authorization", "Bearer $idToken")
+                .post(payload.toRequestBody(jsonType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("CF batch HTTP ${resp.code}")
+                JSONObject(resp.body.string()).optInt("inserted", items.size)
+            }
+        }
+    }
+
+    suspend fun getPresence(idToken: String): Result<CfPartnerPresence?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/api/presence")
+                .addHeader("Authorization", "Bearer $idToken")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("CF presence read HTTP ${resp.code}")
+                parsePartnerPresence(JSONObject(resp.body.string()).optJSONObject("partner"))
+            }
+        }
+    }
+
+    suspend fun updatePresence(
+        online: Boolean?,
+        typing: Boolean?,
+        displayName: String? = null,
+        photoBase64: String? = null,
+        idToken: String
+    ): Result<CfPartnerPresence?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                online?.let { put("online", it) }
+                typing?.let { put("typing", it) }
+                displayName?.let { put("displayName", it) }
+                photoBase64?.let { put("photoBase64", it) }
+            }.toString()
+            val req = Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/api/presence")
+                .addHeader("Authorization", "Bearer $idToken")
+                .post(payload.toRequestBody(jsonType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("CF presence HTTP ${resp.code}")
+                parsePartnerPresence(JSONObject(resp.body.string()).optJSONObject("partner"))
+            }
+        }
+    }
+
+    private fun parsePartnerPresence(p: JSONObject?): CfPartnerPresence? {
+        p ?: return null
+        return CfPartnerPresence(
+            online = p.optBoolean("online", false),
+            lastSeen = p.optLong("lastSeen", 0L),
+            typing = p.optBoolean("typing", false),
+            typingAt = p.optLong("typingAt", 0L),
+            displayName = p.optString("displayName").takeIf { it.isNotBlank() },
+            photoBase64 = p.optString("photoBase64").takeIf { it.isNotBlank() }
+        )
+    }
+}

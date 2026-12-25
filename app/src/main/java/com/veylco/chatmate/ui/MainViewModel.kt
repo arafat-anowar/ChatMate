@@ -183,7 +183,18 @@ class MainViewModel(
     private val _isLinkedDevicesOpen = MutableStateFlow(false)
     val isLinkedDevicesOpen: StateFlow<Boolean> = _isLinkedDevicesOpen.asStateFlow()
 
+    private val _linkedStatusMessage = MutableStateFlow<String?>(null)
+    val linkedStatusMessage: StateFlow<String?> = _linkedStatusMessage.asStateFlow()
+
+    private val _linkedStatusIsError = MutableStateFlow(false)
+    val linkedStatusIsError: StateFlow<Boolean> = _linkedStatusIsError.asStateFlow()
+
+    private val _isLinkingBrowser = MutableStateFlow(false)
+    val isLinkingBrowser: StateFlow<Boolean> = _isLinkingBrowser.asStateFlow()
+
     fun openLinkedDevices() {
+        _linkedStatusMessage.value = null
+        _linkedStatusIsError.value = false
         _isLinkedDevicesOpen.value = true
     }
 
@@ -300,15 +311,17 @@ class MainViewModel(
 
     fun approveQrLink(qrPayload: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Linking PC / Web browser…")
+            _isLinkingBrowser.value = true
+            _linkedStatusIsError.value = false
+            _linkedStatusMessage.value = "Linking PC / Web browser…"
             val res = repository.approveQrLink(qrPayload)
-            _settingsState.value = if (res.isSuccess) {
-                SettingsUiState(statusMessage = "Browser linked! Syncing all messages automatically.")
+            _isLinkingBrowser.value = false
+            if (res.isSuccess) {
+                _linkedStatusIsError.value = false
+                _linkedStatusMessage.value = "Browser linked! Syncing all messages automatically."
             } else {
-                SettingsUiState(
-                    statusMessage = res.exceptionOrNull()?.message ?: "Failed to link browser.",
-                    isError = true
-                )
+                _linkedStatusIsError.value = true
+                _linkedStatusMessage.value = res.exceptionOrNull()?.message ?: "Failed to link browser."
             }
         }
     }

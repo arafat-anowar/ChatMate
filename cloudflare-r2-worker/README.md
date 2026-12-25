@@ -15,6 +15,12 @@ Deploy this zero-dependency Worker in front of your private Cloudflare R2 bucket
    - In the Worker → **Settings → Bindings → Add → R2 bucket**:
      - Variable name: `MEDIA_BUCKET`
      - R2 bucket: `chatmate-media`
+   - *(Replaces Firestore daily limits with 5M reads/day + 100K writes/day FREE!)*:
+     - Go to **Storage & Databases → D1 SQL Database → Create** (name: `chatmate-db`).
+     - In the Worker → **Settings → Bindings → Add → D1 database**:
+       - Variable name: `CHAT_DB`
+       - D1 database: `chatmate-db`
+     - Tables auto-create on first request (SQL reference in `schema.sql`).
    - In the Worker → **Settings → Variables and Secrets**:
      - `FIREBASE_PROJECT_ID` = `your-firebase-project-id`
      - `ALLOWED_UID_A` = UID of user A
