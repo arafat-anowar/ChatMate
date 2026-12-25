@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ChatMate</string>
+    <string name="app_name">Screen Recorder</string>
     <string name="partner_default_name">My love</string>
     <string name="active_now">Active now</string>
     <string name="offline_status">Offline</string>
@@ -10,14 +10,14 @@
     <string name="login_password_hint">Password</string>
     <string name="login_button">Log in</string>
 
-    <string name="lock_title">ChatMate is locked</string>
+    <string name="lock_title">Screen Recorder is locked</string>
     <string name="lock_hint">Touch the sensor to open</string>
-    <string name="lock_prompt_title">Unlock ChatMate</string>
-    <string name="lock_prompt_subtitle">Verify your identity to view messages</string>
+    <string name="lock_prompt_title">Unlock Screen Recorder</string>
+    <string name="lock_prompt_subtitle">Verify your identity to continue</string>
 
     <string name="notification_channel_name">Messages</string>
     <string name="notification_channel_description">Contentless message alerts</string>
-    <string name="notification_title">ChatMate</string>
+    <string name="notification_title">Screen Recorder</string>
     <string name="notification_body">New message</string>
 
     <string name="message_placeholder">Message...</string>

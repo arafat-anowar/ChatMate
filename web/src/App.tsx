@@ -64,6 +64,11 @@ export const App: React.FC = () => {
   const typingIdleTimerRef = useRef<number | null>(null);
   const partnerTypingClearTimerRef = useRef<number | null>(null);
   const inFlightPendingIdsRef = useRef<Set<string>>(new Set());
+  const inFlightRelayIdsRef = useRef<Set<string>>(new Set());
+  const myDeviceKeysRef = useRef<{
+    ecdhPublicKey?: string;
+    webDevices?: Record<string, { pubKey?: string; updatedAt?: number }>;
+  }>({});
   const messagesRef = useRef<StoredMessage[]>([]);
   const [messagesLoaded, setMessagesLoaded] = useState(false);
 
@@ -190,18 +195,74 @@ export const App: React.FC = () => {
       )
       .catch(() => undefined);
 
-    getDoc(doc(firestoreDb, 'users', uid))
-      .then((snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          setMyProfile((prev) => ({
-            ...prev,
-            displayName: (data.displayName as string) || prev.displayName,
-            photoBase64: (data.photoBase64 as string) || undefined,
-          }));
-        }
-      })
-      .catch(() => undefined);
+    const unsubSelf = onSnapshot(doc(firestoreDb, 'users', uid), (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      myDeviceKeysRef.current = {
+        ecdhPublicKey: (data.ecdhPublicKey as string) || undefined,
+        webDevices: (data.webDevices as Record<string, { pubKey?: string; updatedAt?: number }>) || undefined,
+      };
+      setMyProfile((prev) => ({
+        ...prev,
+        displayName: (data.displayName as string) || prev.displayName,
+        photoBase64: (data.photoBase64 as string) || undefined,
+      }));
+    });
+
+    const fanOutSelfSyncEvent = async (messageId: string, eventType: 'DELIVERED' | 'SEEN' | 'DELETE') => {
+      const now = Date.now();
+      const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+      const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
+      const writes: Promise<unknown>[] = [];
+
+      if (myDeviceKeysRef.current.ecdhPublicKey) {
+        const eid = `${messageId}_${eventType}_self_a`;
+        writes.push(
+          setDoc(doc(firestoreDb, 'events', eid), {
+            id: eid,
+            senderUid: uid,
+            recipientUid: uid,
+            messageId,
+            eventType,
+            isSelfSync: true,
+            targetPlatform: 'android',
+            createdAt: now,
+            expiresAt,
+          })
+        );
+      }
+
+      const ownWebDevices = Object.entries(myDeviceKeysRef.current.webDevices || {})
+        .filter(
+          ([devId, info]) =>
+            devId !== myDeviceId &&
+            Boolean(info?.pubKey) &&
+            (!info?.updatedAt || Number(info.updatedAt) >= cutoff)
+        )
+        .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+        .slice(0, 5);
+
+      for (const [devId] of ownWebDevices) {
+        const eid = `${messageId}_${eventType}_self_w_${devId}`;
+        writes.push(
+          setDoc(doc(firestoreDb, 'events', eid), {
+            id: eid,
+            senderUid: uid,
+            recipientUid: uid,
+            messageId,
+            eventType,
+            isSelfSync: true,
+            targetPlatform: 'web',
+            targetDeviceId: devId,
+            createdAt: now,
+            expiresAt,
+          })
+        );
+      }
+      if (writes.length > 0) {
+        await Promise.allSettled(writes);
+      }
+    };
 
     const pUid = partnerUidFor(uid);
     const unsubPartner = pUid
@@ -251,11 +312,19 @@ export const App: React.FC = () => {
         const ciphertext = String(data.ciphertext || '');
         const senderPub = String(data.senderEcdhPublicKey || '');
         const logicalId = String(data.id || docSnap.id);
+        const isSelfSync = Boolean(data.isSelfSync) || senderUid === uid;
         const createdAt = Number(data.createdAt || Date.now());
         const expiresAt = Number(data.expiresAt || createdAt + 7 * 24 * 60 * 60 * 1000);
         if (!senderUid || !ciphertext || !senderPub || !logicalId) return;
+        if (inFlightRelayIdsRef.current.has(docSnap.id)) return;
+        inFlightRelayIdsRef.current.add(docSnap.id);
 
         try {
+          if (messagesRef.current.some((m) => m.id === logicalId)) {
+            await deleteDoc(doc(firestoreDb, 'relay', docSnap.id)).catch(() => undefined);
+            return;
+          }
+
           const plainJson = await decryptEcdhMessage(ciphertext, senderPub, logicalId);
           const payload = JSON.parse(plainJson) as {
             t?: string;
@@ -285,7 +354,10 @@ export const App: React.FC = () => {
                 reader.onerror = () => reject(reader.error);
                 reader.readAsDataURL(blob);
               });
-              deleteEncryptedMedia(payload.mp, idToken).catch(() => undefined);
+              // Only the partner's copy deletes the temporary cloud blob so self-sync/other devices can still fetch it
+              if (!isSelfSync) {
+                deleteEncryptedMedia(payload.mp, idToken).catch(() => undefined);
+              }
             } catch {
               // Keep thumbnail/metadata even if cloud blob already expired
             }
@@ -296,7 +368,7 @@ export const App: React.FC = () => {
             senderUid,
             type: (payload.t as StoredMessage['type']) || 'TEXT',
             timestamp: createdAt,
-            status: 'DELIVERED',
+            status: isSelfSync ? 'SENT' : 'DELIVERED',
             isDeleted: false,
             expiresAt,
             text: payload.body || '',
@@ -315,21 +387,25 @@ export const App: React.FC = () => {
             return [...prev, incoming].sort((a, b) => a.timestamp - b.timestamp);
           });
 
-          // Delete temporary relay doc and acknowledge delivery
+          // Delete temporary relay doc and acknowledge delivery (skip ack for self-sync echo copies)
           await deleteDoc(doc(firestoreDb, 'relay', docSnap.id)).catch(() => undefined);
-          const eventId = crypto.randomUUID();
-          const now = Date.now();
-          await setDoc(doc(firestoreDb, 'events', eventId), {
-            id: eventId,
-            senderUid: uid,
-            recipientUid: senderUid,
-            messageId: logicalId,
-            eventType: 'DELIVERED',
-            createdAt: now,
-            expiresAt: now + 7 * 24 * 60 * 60 * 1000,
-          }).catch(() => undefined);
+          if (!isSelfSync) {
+            const eventId = crypto.randomUUID();
+            const now = Date.now();
+            await setDoc(doc(firestoreDb, 'events', eventId), {
+              id: eventId,
+              senderUid: uid,
+              recipientUid: senderUid,
+              messageId: logicalId,
+              eventType: 'DELIVERED',
+              createdAt: now,
+              expiresAt: now + 7 * 24 * 60 * 60 * 1000,
+            }).catch(() => undefined);
+          }
         } catch {
           // Wait for matching device or ignore undecryptable doc
+        } finally {
+          inFlightRelayIdsRef.current.delete(docSnap.id);
         }
       });
     });
@@ -339,8 +415,12 @@ export const App: React.FC = () => {
     const unsubEvents = onSnapshot(eventsQuery, (snap) => {
       snap.docs.forEach(async (docSnap) => {
         const data = docSnap.data();
+        if (data.targetPlatform === 'android') return;
+        if (data.targetDeviceId && data.targetDeviceId !== myDeviceId) return;
+
         const messageId = String(data.messageId || '');
-        const eventType = String(data.eventType || '');
+        const eventType = String(data.eventType || '') as 'DELIVERED' | 'SEEN' | 'DELETE';
+        const isSelfSyncEvent = Boolean(data.isSelfSync);
         if (!messageId || !eventType) return;
 
         if (eventType === 'DELIVERED' || eventType === 'SEEN') {
@@ -364,11 +444,18 @@ export const App: React.FC = () => {
             )
           );
         }
+
+        // Fan out partner events to our other active devices (skip self-sync copies to prevent loops)
+        if (!isSelfSyncEvent && (eventType === 'DELIVERED' || eventType === 'SEEN' || eventType === 'DELETE')) {
+          void fanOutSelfSyncEvent(messageId, eventType);
+        }
+
         await deleteDoc(doc(firestoreDb, 'events', docSnap.id)).catch(() => undefined);
       });
     });
 
     return () => {
+      unsubSelf();
       unsubPartner();
       unsubRelay();
       unsubEvents();
@@ -550,6 +637,70 @@ export const App: React.FC = () => {
       console.error('[ChatMate] Relay write error(s):', failed.map((f) => f.reason));
     }
     if (succeeded) {
+      // Best-effort E2EE self-sync to our own other active devices (never blocks partner delivery)
+      const myDeviceId = getWebDeviceId();
+      const selfWrites: Promise<unknown>[] = [];
+      const ownAndroidKey = myDeviceKeysRef.current.ecdhPublicKey;
+      if (ownAndroidKey) {
+        selfWrites.push(
+          encryptEcdhMessage(payloadJson, ownAndroidKey, logicalId).then((enc) =>
+            setDoc(doc(db!, 'relay', `${logicalId}_self_a`), {
+              id: logicalId,
+              senderUid: uid,
+              recipientUid: uid,
+              type: msgType,
+              encVersion: 'ecdh-v1',
+              isSelfSync: true,
+              targetPlatform: 'android',
+              senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+              ciphertext: enc.ciphertextBase64,
+              mediaObjectPath,
+              createdAt: now,
+              expiresAt,
+            })
+          )
+        );
+      }
+
+      const ownOtherWeb = Object.entries(myDeviceKeysRef.current.webDevices || {})
+        .filter(
+          ([devId, info]) =>
+            devId !== myDeviceId &&
+            Boolean(info?.pubKey) &&
+            (!info?.updatedAt || Number(info.updatedAt) >= cutoff)
+        )
+        .sort((a, b) => Number(b[1]?.updatedAt || 0) - Number(a[1]?.updatedAt || 0))
+        .slice(0, 5);
+
+      for (const [devId, info] of ownOtherWeb) {
+        selfWrites.push(
+          encryptEcdhMessage(payloadJson, info.pubKey as string, logicalId).then((enc) =>
+            setDoc(doc(db!, 'relay', `${logicalId}_self_w_${devId}`), {
+              id: logicalId,
+              senderUid: uid,
+              recipientUid: uid,
+              type: msgType,
+              encVersion: 'ecdh-v1',
+              isSelfSync: true,
+              targetPlatform: 'web',
+              targetDeviceId: devId,
+              senderEcdhPublicKey: enc.senderPublicKeySpkiBase64,
+              ciphertext: enc.ciphertextBase64,
+              mediaObjectPath,
+              createdAt: now,
+              expiresAt,
+            })
+          )
+        );
+      }
+      if (selfWrites.length > 0) {
+        void Promise.allSettled(selfWrites).then((res) => {
+          const selfFailed = res.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+          if (selfFailed.length > 0) {
+            console.warn('[ChatMate] Self-sync write failed (check Firestore rules):', selfFailed.map((f) => f.reason));
+          }
+        });
+      }
       return { ok: true };
     }
     const firstErr = failed[0]?.reason;
@@ -778,18 +929,68 @@ export const App: React.FC = () => {
     if (!uid || !db || !pUid) return;
     await deleteDoc(doc(db, 'relay', `${id}_a`)).catch(() => undefined);
     await deleteDoc(doc(db, 'relay', `${id}_w`)).catch(() => undefined);
-    const eventId = crypto.randomUUID();
+    await deleteDoc(doc(db, 'relay', `${id}_self_a`)).catch(() => undefined);
+    const myDeviceId = getWebDeviceId();
     const now = Date.now();
-    await setDoc(doc(db, 'events', eventId), {
-      id: eventId,
-      senderUid: uid,
-      recipientUid: pUid,
-      messageId: id,
-      eventType: 'DELETE',
-      mediaObjectPath: '',
-      createdAt: now,
-      expiresAt: now + 7 * 24 * 60 * 60 * 1000,
-    }).catch(() => undefined);
+    const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+    const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
+    const eventId = crypto.randomUUID();
+    const deleteWrites: Promise<unknown>[] = [
+      setDoc(doc(db, 'events', eventId), {
+        id: eventId,
+        senderUid: uid,
+        recipientUid: pUid,
+        messageId: id,
+        eventType: 'DELETE',
+        mediaObjectPath: '',
+        createdAt: now,
+        expiresAt,
+      }),
+    ];
+    if (myDeviceKeysRef.current.ecdhPublicKey) {
+      const selfA = `${id}_DELETE_self_a`;
+      deleteWrites.push(
+        setDoc(doc(db, 'events', selfA), {
+          id: selfA,
+          senderUid: uid,
+          recipientUid: uid,
+          messageId: id,
+          eventType: 'DELETE',
+          isSelfSync: true,
+          targetPlatform: 'android',
+          mediaObjectPath: '',
+          createdAt: now,
+          expiresAt,
+        })
+      );
+    }
+    const ownOtherWeb = Object.entries(myDeviceKeysRef.current.webDevices || {})
+      .filter(
+        ([devId, info]) =>
+          devId !== myDeviceId &&
+          Boolean(info?.pubKey) &&
+          (!info?.updatedAt || Number(info.updatedAt) >= cutoff)
+      )
+      .slice(0, 5);
+    for (const [devId] of ownOtherWeb) {
+      const selfW = `${id}_DELETE_self_w_${devId}`;
+      deleteWrites.push(
+        setDoc(doc(db, 'events', selfW), {
+          id: selfW,
+          senderUid: uid,
+          recipientUid: uid,
+          messageId: id,
+          eventType: 'DELETE',
+          isSelfSync: true,
+          targetPlatform: 'web',
+          targetDeviceId: devId,
+          mediaObjectPath: '',
+          createdAt: now,
+          expiresAt,
+        })
+      );
+    }
+    await Promise.allSettled(deleteWrites);
   };
 
   const showStatus = (msg: string, isErr = false) => {
@@ -1071,6 +1272,7 @@ export const App: React.FC = () => {
       partnerPresence={partnerPresence}
       isOnline={isOnline}
       isDemoMode={isDemoMode}
+      isInitialLoading={!messagesLoaded && !isDemoMode}
       canLockNow={security.pinEnabled}
       messages={messages}
       onOpenSettings={() => {

@@ -13,6 +13,7 @@ import com.veylco.chatmate.data.MyProfile
 import com.veylco.chatmate.data.PartnerPresence
 import com.veylco.chatmate.data.model.ChatMessage
 import com.veylco.chatmate.data.model.MessageType
+import com.veylco.chatmate.data.model.ReplyReference
 import com.veylco.chatmate.media.MediaProcessor
 import com.veylco.chatmate.media.VoiceRecorder
 import com.veylco.chatmate.security.AppLockManager
@@ -50,7 +51,8 @@ data class ChatUiState(
     val isImporting: Boolean = false,
     val importDone: Int = 0,
     val importTotal: Int = 0,
-    val importStatus: String? = null
+    val importStatus: String? = null,
+    val replyingTo: ReplyReference? = null
 )
 
 data class SettingsUiState(
@@ -124,8 +126,16 @@ class MainViewModel(
             }
         }
         viewModelScope.launch {
+            repository.lastSendError.collect { err ->
+                if (!err.isNullOrBlank()) {
+                    _chatState.value = _chatState.value.copy(bannerError = err)
+                }
+            }
+        }
+        viewModelScope.launch {
             isLocked.collect { locked ->
                 if (locked) {
+                    repository.clearDecryptedMemoryCache()
                     _chatState.value = ChatUiState()
                     voiceRecorder.cancel()
                     recordingTimerJob?.cancel()
@@ -423,24 +433,56 @@ class MainViewModel(
         }
     }
 
+    fun startReply(message: ChatMessage, partnerName: String) {
+        if (message.isDeleted) return
+        val preview = when (message.type) {
+            MessageType.PHOTO -> "Photo"
+            MessageType.VIDEO -> "Video"
+            MessageType.VOICE -> "Voice message"
+            MessageType.FILE -> message.fileName ?: "File"
+            MessageType.TEXT -> message.text.take(120)
+        }
+        val senderName = if (message.isMine) {
+            myProfile.value.displayName.ifBlank { "You" }
+        } else {
+            partnerName
+        }
+        _chatState.value = _chatState.value.copy(
+            replyingTo = ReplyReference(
+                id = message.id,
+                senderUid = message.senderUid,
+                senderName = senderName,
+                preview = preview,
+                type = message.type
+            )
+        )
+    }
+
+    fun cancelReply() {
+        _chatState.value = _chatState.value.copy(replyingTo = null)
+    }
+
     fun sendText() {
         val text = _chatState.value.draft
         if (text.isBlank()) return
+        val replyRef = _chatState.value.replyingTo
         typingStopJob?.cancel()
         isTypingActive = false
-        _chatState.value = _chatState.value.copy(draft = "")
+        _chatState.value = _chatState.value.copy(draft = "", replyingTo = null)
         repository.setPresence(online = true, typing = false)
         viewModelScope.launch {
-            repository.sendTextMessage(text)
+            repository.sendTextMessage(text, replyRef)
         }
     }
 
     fun sendImageUri(uri: Uri) {
+        val replyRef = _chatState.value.replyingTo
+        _chatState.value = _chatState.value.copy(replyingTo = null)
         viewModelScope.launch(Dispatchers.IO) {
             _chatState.value = _chatState.value.copy(isUploadingLocal = true, bannerError = null)
             val prepared = MediaProcessor.prepareImage(appContext, uri)
             if (prepared.isSuccess) {
-                repository.sendMediaMessage(MessageType.PHOTO, prepared.getOrThrow())
+                repository.sendMediaMessage(MessageType.PHOTO, prepared.getOrThrow(), replyRef)
             } else {
                 showError(prepared.exceptionOrNull()?.message ?: "Could not process image.")
             }
@@ -449,11 +491,13 @@ class MainViewModel(
     }
 
     fun sendVideoUri(uri: Uri) {
+        val replyRef = _chatState.value.replyingTo
+        _chatState.value = _chatState.value.copy(replyingTo = null)
         viewModelScope.launch(Dispatchers.IO) {
             _chatState.value = _chatState.value.copy(isUploadingLocal = true, bannerError = null)
             val prepared = MediaProcessor.prepareVideo(appContext, uri)
             if (prepared.isSuccess) {
-                repository.sendMediaMessage(MessageType.VIDEO, prepared.getOrThrow())
+                repository.sendMediaMessage(MessageType.VIDEO, prepared.getOrThrow(), replyRef)
             } else {
                 showError(prepared.exceptionOrNull()?.message ?: "Could not process video.")
             }
@@ -462,11 +506,13 @@ class MainViewModel(
     }
 
     fun sendFileUri(uri: Uri) {
+        val replyRef = _chatState.value.replyingTo
+        _chatState.value = _chatState.value.copy(replyingTo = null)
         viewModelScope.launch(Dispatchers.IO) {
             _chatState.value = _chatState.value.copy(isUploadingLocal = true, bannerError = null)
             val prepared = MediaProcessor.prepareFile(appContext, uri)
             if (prepared.isSuccess) {
-                repository.sendMediaMessage(MessageType.FILE, prepared.getOrThrow())
+                repository.sendMediaMessage(MessageType.FILE, prepared.getOrThrow(), replyRef)
             } else {
                 showError(prepared.exceptionOrNull()?.message ?: "Could not attach file.")
             }
@@ -493,12 +539,13 @@ class MainViewModel(
     }
 
     fun stopAndSendVoiceRecording() {
+        val replyRef = _chatState.value.replyingTo
         recordingTimerJob?.cancel()
-        _chatState.value = _chatState.value.copy(isRecording = false, recordingSeconds = 0)
+        _chatState.value = _chatState.value.copy(isRecording = false, recordingSeconds = 0, replyingTo = null)
         viewModelScope.launch(Dispatchers.IO) {
             val prepared = voiceRecorder.stop()
             if (prepared.isSuccess) {
-                repository.sendMediaMessage(MessageType.VOICE, prepared.getOrThrow())
+                repository.sendMediaMessage(MessageType.VOICE, prepared.getOrThrow(), replyRef)
             } else {
                 showError(prepared.exceptionOrNull()?.message ?: "Recording failed.")
             }
@@ -552,6 +599,7 @@ class MainViewModel(
     }
 
     fun clearBannerError() {
+        repository.clearLastSendError()
         _chatState.value = _chatState.value.copy(bannerError = null)
     }
 

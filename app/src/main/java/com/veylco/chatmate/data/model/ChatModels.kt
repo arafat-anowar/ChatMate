@@ -22,6 +22,39 @@ enum class MessageStatus {
 }
 
 /**
+ * Cross-platform quoted reply reference (matches Web JSON key "rt").
+ */
+data class ReplyReference(
+    val id: String,
+    val senderUid: String,
+    val senderName: String,
+    val preview: String,
+    val type: MessageType
+) {
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("senderUid", senderUid)
+        put("senderName", senderName)
+        put("preview", preview)
+        put("type", type.name)
+    }
+
+    companion object {
+        fun fromJsonObject(obj: JSONObject?): ReplyReference? {
+            obj ?: return null
+            val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
+            return ReplyReference(
+                id = id,
+                senderUid = obj.optString("senderUid"),
+                senderName = obj.optString("senderName").ifBlank { "Partner" },
+                preview = obj.optString("preview"),
+                type = MessageType.from(obj.optString("type", "TEXT"))
+            )
+        }
+    }
+}
+
+/**
  * Plaintext structure serialized inside the Tink Hybrid-encrypted relay envelope AND
  * inside the local Tink AEAD-encrypted Room payload column.
  */
@@ -34,7 +67,8 @@ data class MessagePayload(
     val durationMs: Long = 0L,
     val mediaObjectPath: String? = null,
     val mediaKeyBase64: String? = null,
-    val thumbnailBase64: String? = null
+    val thumbnailBase64: String? = null,
+    val replyTo: ReplyReference? = null
 ) {
     fun toJsonString(): String = JSONObject().apply {
         put("t", type.name)
@@ -46,6 +80,7 @@ data class MessagePayload(
         mediaObjectPath?.let { put("mp", it) }
         mediaKeyBase64?.let { put("mk", it) }
         thumbnailBase64?.let { put("th", it) }
+        replyTo?.let { put("rt", it.toJsonObject()) }
     }.toString()
 
     companion object {
@@ -60,7 +95,8 @@ data class MessagePayload(
                 durationMs = obj.optLong("dur", 0L),
                 mediaObjectPath = obj.optString("mp").takeIf { it.isNotBlank() },
                 mediaKeyBase64 = obj.optString("mk").takeIf { it.isNotBlank() },
-                thumbnailBase64 = obj.optString("th").takeIf { it.isNotBlank() }
+                thumbnailBase64 = obj.optString("th").takeIf { it.isNotBlank() },
+                replyTo = ReplyReference.fromJsonObject(obj.optJSONObject("rt"))
             )
         }
     }
@@ -87,5 +123,6 @@ data class ChatMessage(
     val mediaObjectPath: String?,
     val mediaKeyBase64: String?,
     val thumbnailBase64: String?,
-    val hasLocalEncryptedMedia: Boolean
+    val hasLocalEncryptedMedia: Boolean,
+    val replyTo: ReplyReference? = null
 )

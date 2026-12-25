@@ -12,10 +12,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import com.veylco.chatmate.ui.theme.ChatMateColors
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
@@ -157,6 +162,7 @@ class MainActivity : FragmentActivity() {
                 val chatState by viewModel.chatState.collectAsState()
                 val partnerPresence by viewModel.partnerPresence.collectAsState()
                 val isOnline by viewModel.isOnline.collectAsState()
+                val availableUpdate by app.updateManager.availableUpdate.collectAsState()
                 val pagedMessages = viewModel.pagedMessages.collectAsLazyPagingItems()
 
                 when {
@@ -245,6 +251,11 @@ class MainActivity : FragmentActivity() {
                             onDismissMediaViewer = viewModel::closeMediaViewer,
                             onDecryptVoiceFile = viewModel::decryptVoiceFile,
                             onRetryMessage = viewModel::retryMessage,
+                            onReplyToMessage = { msg ->
+                                val pName = partnerPresence.displayName ?: AppConfig.partnerNameFor(uid.orEmpty())
+                                viewModel.startReply(msg, pName)
+                            },
+                            onCancelReply = viewModel::cancelReply,
                             onDeleteForBoth = viewModel::deleteMessageForBoth,
                             onDismissBannerError = viewModel::clearBannerError,
                             onImportInstagramClick = viewModel::startInstagramImport,
@@ -255,6 +266,47 @@ class MainActivity : FragmentActivity() {
                             }
                         )
                     }
+                }
+
+                // Remote App Update Dialog (driven by Firestore appConfig/update)
+                availableUpdate?.let { update ->
+                    AlertDialog(
+                        onDismissRequest = {
+                            if (!update.forceUpdate) app.updateManager.dismissCurrentUpdate()
+                        },
+                        containerColor = ChatMateColors.Surface,
+                        title = {
+                            Text(
+                                "Update available (v${update.latestVersionName})",
+                                color = ChatMateColors.TextPrimary
+                            )
+                        },
+                        text = {
+                            Text(
+                                update.releaseNotes,
+                                color = ChatMateColors.TextSecondary
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    app.updateManager.startUpdateDownload(this@MainActivity, update)
+                                    if (!update.forceUpdate) {
+                                        app.updateManager.dismissCurrentUpdate()
+                                    }
+                                }
+                            ) {
+                                Text("Update now", color = ChatMateColors.AccentBright)
+                            }
+                        },
+                        dismissButton = {
+                            if (!update.forceUpdate) {
+                                TextButton(onClick = { app.updateManager.dismissCurrentUpdate() }) {
+                                    Text("Later", color = Color.Gray)
+                                }
+                            }
+                        }
+                    )
                 }
             }
         }

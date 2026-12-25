@@ -45,6 +45,7 @@ interface ChatViewProps {
   partnerPresence: PartnerPresence;
   isOnline: boolean;
   isDemoMode?: boolean;
+  isInitialLoading?: boolean;
   canLockNow?: boolean;
   messages: StoredMessage[];
   onOpenSettings: () => void;
@@ -188,6 +189,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   partnerPresence,
   isOnline,
   isDemoMode,
+  isInitialLoading,
   canLockNow,
   messages,
   onOpenSettings,
@@ -828,7 +830,64 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </button>
           )}
 
-          {visibleMessages.length === 0 ? (
+          {isInitialLoading && visibleMessages.length === 0 ? (
+            <div
+              aria-label="Loading messages"
+              style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'flex-end',
+                gap: '12px',
+                padding: '12px 4px',
+              }}
+            >
+              {[
+                { mine: false, w: '46%', h: 38, avatar: true },
+                { mine: false, w: '32%', h: 36, avatar: false },
+                { mine: true, w: '42%', h: 38, avatar: false },
+                { mine: false, w: '56%', h: 54, avatar: true },
+                { mine: true, w: '36%', h: 36, avatar: false },
+                { mine: true, w: '50%', h: 42, avatar: false },
+                { mine: false, w: '40%', h: 38, avatar: true },
+              ].map((item, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-end',
+                    justifyContent: item.mine ? 'flex-end' : 'flex-start',
+                    gap: '8px',
+                  }}
+                >
+                  {!item.mine && (
+                    <div
+                      className={item.avatar ? 'skeleton-bubble' : undefined}
+                      style={{
+                        width: '28px',
+                        height: '28px',
+                        borderRadius: '50%',
+                        flexShrink: 0,
+                        visibility: item.avatar ? 'visible' : 'hidden',
+                      }}
+                    />
+                  )}
+                  <div
+                    className="skeleton-bubble"
+                    style={{
+                      width: item.w,
+                      maxWidth: '300px',
+                      height: `${item.h}px`,
+                      borderRadius: item.mine
+                        ? '20px 20px 6px 20px'
+                        : '20px 20px 20px 6px',
+                      border: '1px solid rgba(255,255,255,0.04)',
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+          ) : visibleMessages.length === 0 ? (
             <div
               style={{
                 flex: 1,

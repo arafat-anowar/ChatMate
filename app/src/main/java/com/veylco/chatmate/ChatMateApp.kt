@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.veylco.chatmate.data.AppUpdateManager
 import com.veylco.chatmate.data.ChatRepository
 import com.veylco.chatmate.data.local.ChatMateDatabase
 import com.veylco.chatmate.security.AppLockManager
@@ -30,6 +31,8 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         private set
     lateinit var repository: ChatRepository
         private set
+    lateinit var updateManager: AppUpdateManager
+        private set
 
     override fun onCreate() {
         super<Application>.onCreate()
@@ -54,6 +57,8 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
 
         NotificationHelper.ensureChannel(this)
         PendingMessageWorker.schedule(this)
+        updateManager = AppUpdateManager(this)
+        updateManager.startListening()
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
     }
 
@@ -68,6 +73,7 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
 
     override fun onStart(owner: LifecycleOwner) {
         repository.refreshNetworkState()
+        updateManager.startListening()
         if (repository.isLoggedIn()) {
             repository.setPresence(online = true, typing = false)
             repository.syncFcmTokenIfNeeded()

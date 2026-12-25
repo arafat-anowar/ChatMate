@@ -1,5 +1,7 @@
 package com.veylco.chatmate.ui.screens
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Backspace
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
@@ -30,17 +34,25 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.veylco.chatmate.R
 import com.veylco.chatmate.ui.theme.ChatMateColors
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun LockScreen(
@@ -52,18 +64,18 @@ fun LockScreen(
     onRequestFingerprint: () -> Unit,
     onSubmitPin: (String) -> Boolean
 ) {
-    // When PIN is enabled and fingerprint is off, go straight to the randomized PIN keypad.
     var showPinPad by remember(lockEpoch, fingerprintEnabled, pinEnabled) {
         mutableStateOf(pinEnabled && !fingerprintEnabled)
     }
 
-    // Shuffle 0-9 randomly every time the app locks so tap positions never leak the PIN.
     val shuffledDigits = remember(lockEpoch) {
         (0..9).toList().shuffled()
     }
 
     var enteredPin by remember(lockEpoch) { mutableStateOf("") }
     var pinError by remember(lockEpoch) { mutableStateOf<String?>(null) }
+    val shakeOffset = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(lockEpoch, fingerprintEnabled) {
         if (fingerprintEnabled && !showPinPad) {
@@ -74,31 +86,44 @@ fun LockScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ChatMateColors.Background)
-            .padding(horizontal = 28.dp),
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0x3D524FE2), Color.Transparent),
+                    center = Offset(540f, 400f),
+                    radius = 900f
+                )
+            )
+            .background(ChatMateColors.Background.copy(alpha = 0.78f))
+            .padding(horizontal = 24.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(26.dp))
+                .background(ChatMateColors.SurfaceGlass)
+                .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(26.dp))
+                .padding(horizontal = 22.dp, vertical = 30.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(64.dp)
+                    .size(58.dp)
+                    .shadow(14.dp, CircleShape, ambientColor = ChatMateColors.Accent, spotColor = ChatMateColors.Accent)
                     .clip(CircleShape)
-                    .background(ChatMateColors.Accent),
+                    .background(ChatMateColors.AccentGradient),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = if (showPinPad) Icons.Outlined.Lock else Icons.Outlined.FavoriteBorder,
                     contentDescription = null,
-                    tint = ChatMateColors.TextPrimary,
-                    modifier = Modifier.size(30.dp)
+                    tint = Color.White,
+                    modifier = Modifier.size(26.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Text(
                 text = stringResource(R.string.lock_title),
@@ -108,34 +133,53 @@ fun LockScreen(
 
             if (showPinPad && pinEnabled) {
                 Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Enter your $pinLength-digit PIN (randomized keypad)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ChatMateColors.TextHint,
-                    textAlign = TextAlign.Center
-                )
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.White.copy(alpha = 0.05f))
+                        .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Shuffle,
+                        contentDescription = null,
+                        tint = ChatMateColors.AccentBright,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "$pinLength-digit randomized keypad",
+                        fontSize = 11.5.sp,
+                        color = ChatMateColors.TextHint
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(22.dp))
 
-                // PIN Dots
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.offset { IntOffset(shakeOffset.value.roundToInt(), 0) }
                 ) {
                     repeat(pinLength) { index ->
                         val filled = index < enteredPin.length
                         Box(
                             modifier = Modifier
-                                .size(16.dp)
+                                .size(if (filled) 16.dp else 15.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (filled) ChatMateColors.Accent else ChatMateColors.Surface
+                                    when {
+                                        pinError != null -> ChatMateColors.Danger
+                                        filled -> ChatMateColors.AccentBright
+                                        else -> Color.White.copy(alpha = 0.08f)
+                                    }
                                 )
                                 .border(
                                     1.5.dp,
                                     when {
                                         pinError != null -> ChatMateColors.Danger
-                                        filled -> ChatMateColors.Accent
+                                        filled -> ChatMateColors.AccentBright
                                         else -> ChatMateColors.Border
                                     },
                                     CircleShape
@@ -144,21 +188,16 @@ fun LockScreen(
                     }
                 }
 
-                if (!pinError.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = pinError.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ChatMateColors.Danger,
-                        textAlign = TextAlign.Center
-                    )
-                } else {
-                    Spacer(modifier = Modifier.height(28.dp))
-                }
-
                 Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = pinError.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ChatMateColors.Danger,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.height(18.dp)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
 
-                // Randomized 3x4 keypad grid
                 val rows = listOf(
                     shuffledDigits.subList(0, 3),
                     shuffledDigits.subList(3, 6),
@@ -175,63 +214,56 @@ fun LockScreen(
                             val ok = onSubmitPin(next)
                             if (!ok) {
                                 pinError = "Wrong PIN. Try again."
-                                enteredPin = ""
+                                scope.launch {
+                                    listOf(-18f, 18f, -12f, 12f, -6f, 0f).forEach { target ->
+                                        shakeOffset.animateTo(target, tween(45))
+                                    }
+                                    enteredPin = ""
+                                }
                             }
                         }
                     }
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(13.dp)) {
                     rows.forEach { rowDigits ->
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(22.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                             rowDigits.forEach { digit ->
-                                PinKeyButton(
-                                    label = digit.toString(),
-                                    onClick = { onDigitTap(digit) }
-                                )
+                                PinKeyButton(label = digit.toString(), onClick = { onDigitTap(digit) })
                             }
                         }
                     }
 
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(22.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                         if (fingerprintEnabled) {
                             Box(
                                 modifier = Modifier
-                                    .size(72.dp)
+                                    .size(70.dp)
                                     .clip(CircleShape)
-                                    .background(ChatMateColors.Surface)
-                                    .border(1.dp, ChatMateColors.Border, CircleShape)
+                                    .background(Color.White.copy(alpha = 0.05f))
+                                    .border(1.dp, ChatMateColors.BorderSubtle, CircleShape)
                                     .clickable(onClick = onRequestFingerprint),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Fingerprint,
                                     contentDescription = "Use fingerprint",
-                                    tint = ChatMateColors.Accent,
+                                    tint = ChatMateColors.AccentBright,
                                     modifier = Modifier.size(30.dp)
                                 )
                             }
                         } else {
-                            Spacer(modifier = Modifier.size(72.dp))
+                            Spacer(modifier = Modifier.size(70.dp))
                         }
 
-                        PinKeyButton(
-                            label = lastDigit.toString(),
-                            onClick = { onDigitTap(lastDigit) }
-                        )
+                        PinKeyButton(label = lastDigit.toString(), onClick = { onDigitTap(lastDigit) })
 
                         Box(
                             modifier = Modifier
-                                .size(72.dp)
+                                .size(70.dp)
                                 .clip(CircleShape)
-                                .background(ChatMateColors.Surface)
-                                .border(1.dp, ChatMateColors.Border, CircleShape)
+                                .background(Color.White.copy(alpha = 0.05f))
+                                .border(1.dp, ChatMateColors.BorderSubtle, CircleShape)
                                 .clickable {
                                     if (enteredPin.isNotEmpty()) {
                                         enteredPin = enteredPin.dropLast(1)
@@ -244,20 +276,19 @@ fun LockScreen(
                                 imageVector = Icons.AutoMirrored.Outlined.Backspace,
                                 contentDescription = "Delete digit",
                                 tint = ChatMateColors.TextPrimary,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                     }
                 }
             } else {
-                // Fingerprint unlock view
-                Spacer(modifier = Modifier.height(48.dp))
+                Spacer(modifier = Modifier.height(36.dp))
 
                 Box(
                     modifier = Modifier
-                        .size(110.dp)
+                        .size(108.dp)
                         .clip(CircleShape)
-                        .background(ChatMateColors.Surface)
+                        .background(Color.White.copy(alpha = 0.05f))
                         .border(1.5.dp, ChatMateColors.Border, CircleShape)
                         .clickable(onClick = onRequestFingerprint),
                     contentAlignment = Alignment.Center
@@ -265,8 +296,8 @@ fun LockScreen(
                     Icon(
                         imageVector = Icons.Outlined.Fingerprint,
                         contentDescription = stringResource(R.string.lock_hint),
-                        tint = ChatMateColors.Accent.copy(alpha = 0.92f),
-                        modifier = Modifier.size(56.dp)
+                        tint = ChatMateColors.AccentBright,
+                        modifier = Modifier.size(54.dp)
                     )
                 }
 
@@ -284,9 +315,9 @@ fun LockScreen(
                     TextButton(
                         onClick = { showPinPad = true },
                         modifier = Modifier
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(ChatMateColors.Surface)
-                            .border(1.dp, ChatMateColors.Border, RoundedCornerShape(22.dp))
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(999.dp))
                             .padding(horizontal = 12.dp)
                     ) {
                         Icon(
@@ -296,10 +327,7 @@ fun LockScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Use PIN instead",
-                            color = ChatMateColors.TextPrimary
-                        )
+                        Text(text = "Use PIN instead", color = ChatMateColors.TextPrimary)
                     }
                 }
             }
@@ -324,16 +352,16 @@ private fun PinKeyButton(
 ) {
     Box(
         modifier = Modifier
-            .size(72.dp)
+            .size(70.dp)
             .clip(CircleShape)
-            .background(ChatMateColors.Surface)
-            .border(1.dp, ChatMateColors.Border, CircleShape)
+            .background(Color.White.copy(alpha = 0.05f))
+            .border(1.dp, ChatMateColors.BorderSubtle, CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            fontSize = 26.sp,
+            fontSize = 25.sp,
             fontWeight = FontWeight.Medium,
             color = ChatMateColors.TextPrimary
         )

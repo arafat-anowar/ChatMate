@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
+import android.util.LruCache
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -23,6 +24,7 @@ import com.veylco.chatmate.data.model.ChatMessage
 import com.veylco.chatmate.data.model.MessagePayload
 import com.veylco.chatmate.data.model.MessageStatus
 import com.veylco.chatmate.data.model.MessageType
+import com.veylco.chatmate.data.model.ReplyReference
 import com.veylco.chatmate.data.remote.PushNotificationClient
 import com.veylco.chatmate.data.remote.SupabaseStorageClient
 import com.veylco.chatmate.media.PreparedMedia
@@ -103,9 +105,22 @@ class ChatRepository(
     private val _isOnline = MutableStateFlow(checkNetworkConnected())
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
+    private val _lastSendError = MutableStateFlow<String?>(null)
+    val lastSendError: StateFlow<String?> = _lastSendError.asStateFlow()
+
+    fun clearLastSendError() {
+        _lastSendError.value = null
+    }
+
     private var relayListener: ListenerRegistration? = null
     private var eventsListener: ListenerRegistration? = null
     private var partnerListener: ListenerRegistration? = null
+    private val inFlightRelayIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val decryptedPayloadCache = LruCache<String, Pair<Int, MessagePayload>>(250)
+
+    fun clearDecryptedMemoryCache() {
+        decryptedPayloadCache.evictAll()
+    }
 
     fun refreshNetworkState() {
         _isOnline.value = checkNetworkConnected()
@@ -406,11 +421,19 @@ class ChatRepository(
             )
         }
 
-        val payload = runCatching {
-            val json = cryptoManager.decryptLocal(entity.encryptedPayload, entity.id)
-            MessagePayload.fromJsonString(json)
-        }.getOrElse {
-            MessagePayload(type = MessageType.from(entity.type), text = "")
+        val cipherHash = entity.encryptedPayload.contentHashCode()
+        val cached = decryptedPayloadCache.get(entity.id)
+        val payload = if (cached != null && cached.first == cipherHash) {
+            cached.second
+        } else {
+            runCatching {
+                val json = cryptoManager.decryptLocal(entity.encryptedPayload, entity.id)
+                MessagePayload.fromJsonString(json)
+            }.getOrElse {
+                MessagePayload(type = MessageType.from(entity.type), text = "")
+            }.also {
+                decryptedPayloadCache.put(entity.id, cipherHash to it)
+            }
         }
 
         return ChatMessage(
@@ -430,7 +453,8 @@ class ChatRepository(
             mediaObjectPath = payload.mediaObjectPath ?: entity.mediaObjectPath,
             mediaKeyBase64 = payload.mediaKeyBase64,
             thumbnailBase64 = payload.thumbnailBase64,
-            hasLocalEncryptedMedia = mediaStore.hasEncryptedMedia(entity.id)
+            hasLocalEncryptedMedia = mediaStore.hasEncryptedMedia(entity.id),
+            replyTo = payload.replyTo
         )
     }
 
@@ -446,13 +470,13 @@ class ChatRepository(
         return cryptoManager.computeSafetyCode(myKey, partnerKey)
     }
 
-    suspend fun sendTextMessage(text: String): Result<Unit> {
+    suspend fun sendTextMessage(text: String, replyTo: ReplyReference? = null): Result<Unit> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return Result.success(Unit)
         val myUid = _currentUid.value ?: return Result.failure(IllegalStateException("Not logged in"))
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
-        val payload = MessagePayload(type = MessageType.TEXT, text = trimmed)
+        val payload = MessagePayload(type = MessageType.TEXT, text = trimmed, replyTo = replyTo)
         val entity = MessageEntity(
             id = id,
             senderUid = myUid,
@@ -471,7 +495,8 @@ class ChatRepository(
 
     suspend fun sendMediaMessage(
         type: MessageType,
-        media: PreparedMedia
+        media: PreparedMedia,
+        replyTo: ReplyReference? = null
     ): Result<Unit> {
         val myUid = _currentUid.value ?: return Result.failure(IllegalStateException("Not logged in"))
         val now = System.currentTimeMillis()
@@ -490,7 +515,8 @@ class ChatRepository(
             durationMs = media.durationMs,
             mediaObjectPath = objectPath,
             mediaKeyBase64 = mediaKey,
-            thumbnailBase64 = media.thumbnailBase64
+            thumbnailBase64 = media.thumbnailBase64,
+            replyTo = replyTo
         )
         val entity = MessageEntity(
             id = id,
@@ -554,6 +580,7 @@ class ChatRepository(
             "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
         )
         runCatching { db.collection("events").document(eventId).set(eventData).await() }
+        fanOutSelfSyncEventToOwnWebDevices(myUid, messageId, "DELETE")
     }
 
     /** Mark incoming delivered messages as SEEN when chat is unlocked and visible. */
@@ -685,33 +712,54 @@ class ChatRepository(
     }
 
     private suspend fun attemptRelaySend(entity: MessageEntity, payload: MessagePayload) {
-        val db = firestore ?: return
+        val db = firestore ?: run {
+            _lastSendError.value = "Firebase is not initialized."
+            Log.e(TAG, "attemptRelaySend aborted: firestore is null")
+            return
+        }
         val myUid = entity.senderUid
-        val partnerUid = AppConfig.partnerUidFor(myUid) ?: return
+        val partnerUid = AppConfig.partnerUidFor(myUid) ?: run {
+            _lastSendError.value = "Partner UID is not configured."
+            Log.e(TAG, "attemptRelaySend aborted: partnerUid is null")
+            return
+        }
         if (!checkNetworkConnected()) {
             _isOnline.value = false
+            _lastSendError.value = "No internet connection — message stays pending."
+            Log.w(TAG, "attemptRelaySend aborted: offline")
             return
         }
         _isOnline.value = true
 
+        val partnerSnap = runCatching {
+            db.collection("users").document(partnerUid).get().await()
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to fetch partner doc: ${err.message}")
+        }.getOrNull()
+
         val partnerPubKey = _partnerPresence.value.publicKeyBase64
             ?: prefs.getString(KEY_PARTNER_PUBKEY, null)
-            ?: runCatching {
-                db.collection("users").document(partnerUid).get().await().getString("publicKey")
-            }.getOrNull()?.also {
+            ?: partnerSnap?.getString("publicKey")?.takeIf { it.isNotBlank() }?.also {
                 prefs.edit().putString(KEY_PARTNER_PUBKEY, it).apply()
             }
-            ?: return // Keep PENDING until partner opens app and publishes their public key.
 
-        val idToken = runCatching {
-            auth?.currentUser?.getIdToken(false)?.await()?.token
-        }.getOrNull() ?: return
-
-        // 1. If media, upload encrypted bytes to Supabase Storage with progress updates.
+        // Only require Firebase ID token upfront when uploading media to Supabase Storage.
+        var idToken: String? = null
         if (payload.mediaObjectPath != null) {
+            idToken = runCatching {
+                auth?.currentUser?.getIdToken(false)?.await()?.token
+            }.onFailure { err ->
+                Log.e(TAG, "getIdToken failed for media upload: ${err.message}")
+            }.getOrNull()
+            if (idToken == null) {
+                _lastSendError.value = "Auth token unavailable for media upload. Check login."
+                return
+            }
+
             messageDao.updateStatus(entity.id, MessageStatus.UPLOADING.name, 0.05f)
             val encryptedBytes = mediaStore.readEncryptedBytes(entity.id) ?: run {
                 messageDao.updateStatus(entity.id, MessageStatus.FAILED.name, 0f)
+                _lastSendError.value = "Encrypted media file missing locally."
                 return
             }
             val uploadResult = storageClient.uploadEncryptedObject(
@@ -725,56 +773,62 @@ class ChatRepository(
                 }
             )
             if (uploadResult.isFailure) {
+                val errMsg = uploadResult.exceptionOrNull()?.message ?: "Supabase upload failed."
+                Log.e(TAG, "Media upload failed: $errMsg")
+                _lastSendError.value = "Media upload failed: $errMsg"
                 messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
                 return
             }
         }
 
-        // 2. Hybrid-encrypt payload envelope using partner's public keyset.
-        val ciphertext = cryptoManager.encryptForPartner(
-            plaintext = payload.toJsonString().toByteArray(Charsets.UTF_8),
-            partnerPublicKeyBase64 = partnerPubKey,
-            associatedData = entity.id.toByteArray(Charsets.UTF_8)
-        )
+        var anySaved = false
+        var lastError: String? = null
 
-        val relayDoc = hashMapOf(
-            "id" to entity.id,
-            "senderUid" to myUid,
-            "recipientUid" to partnerUid,
-            "type" to payload.type.name,
-            "ciphertext" to ciphertext,
-            "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
-            "createdAt" to entity.timestamp,
-            "expiresAt" to entity.expiresAt
-        )
-
-        val relaySaved = runCatching {
-            db.collection("relay").document(entity.id).set(relayDoc).await()
-        }.isSuccess
-
-        if (!relaySaved) {
-            messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
-            return
+        // 2a. Hybrid-encrypt payload envelope using partner's Android Tink public keyset.
+        if (!partnerPubKey.isNullOrBlank()) {
+            val androidSend = runCatching {
+                val ciphertext = cryptoManager.encryptForPartner(
+                    plaintext = payload.toJsonString().toByteArray(Charsets.UTF_8),
+                    partnerPublicKeyBase64 = partnerPubKey,
+                    associatedData = entity.id.toByteArray(Charsets.UTF_8)
+                )
+                val relayDoc = hashMapOf(
+                    "id" to entity.id,
+                    "senderUid" to myUid,
+                    "recipientUid" to partnerUid,
+                    "type" to payload.type.name,
+                    "ciphertext" to ciphertext,
+                    "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
+                    "createdAt" to entity.timestamp,
+                    "expiresAt" to entity.expiresAt
+                )
+                db.collection("relay").document(entity.id).set(relayDoc).await()
+            }
+            if (androidSend.isSuccess) {
+                anySaved = true
+            } else {
+                lastError = androidSend.exceptionOrNull()?.message ?: "Android relay write failed."
+                Log.e(TAG, "Android relay send failed: $lastError")
+            }
+        } else {
+            Log.w(TAG, "Partner Android publicKey missing; trying Web mirror.")
         }
 
-        messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
-
         // 2b. Mirror an ECDH-encrypted copy to every active partner Web browser (Phone Web + PC Web).
-        runCatching {
-            val partnerSnap = db.collection("users").document(partnerUid).get().await()
-            val webDevicesRaw = partnerSnap.get("webDevices") as? Map<*, *>
-            val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
-            val targets = webDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
-                val devId = devIdAny as? String ?: return@mapNotNull null
-                val info = infoAny as? Map<*, *> ?: return@mapNotNull null
-                val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
-                if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
-                devId to pub
-            }?.take(5).orEmpty()
+        val webDevicesRaw = partnerSnap?.get("webDevices") as? Map<*, *>
+        val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+        val targets = webDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
+            val devId = devIdAny as? String ?: return@mapNotNull null
+            val info = infoAny as? Map<*, *> ?: return@mapNotNull null
+            val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+            if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
+            devId to pub
+        }?.take(5).orEmpty()
 
-            if (targets.isNotEmpty()) {
-                targets.forEach { (devId, pubKey) ->
+        if (targets.isNotEmpty()) {
+            targets.forEach { (devId, pubKey) ->
+                val webSend = runCatching {
                     val webCipher = ecdhBridge.encrypt(
                         plaintextJson = payload.toJsonString(),
                         peerPublicKeySpkiBase64 = pubKey,
@@ -796,9 +850,17 @@ class ChatRepository(
                     )
                     db.collection("relay").document("${entity.id}_w_$devId").set(webRelayDoc).await()
                 }
-            } else {
-                val fallbackWebKey = partnerSnap.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() }
-                if (fallbackWebKey != null) {
+                if (webSend.isSuccess) {
+                    anySaved = true
+                } else {
+                    lastError = webSend.exceptionOrNull()?.message ?: "Web relay write failed."
+                    Log.e(TAG, "Web relay send failed ($devId): $lastError")
+                }
+            }
+        } else {
+            val fallbackWebKey = partnerSnap?.getString("webEcdhPublicKey")?.takeIf { it.isNotBlank() }
+            if (fallbackWebKey != null) {
+                val webSend = runCatching {
                     val webCipher = ecdhBridge.encrypt(
                         plaintextJson = payload.toJsonString(),
                         peerPublicKeySpkiBase64 = fallbackWebKey,
@@ -819,12 +881,73 @@ class ChatRepository(
                     )
                     db.collection("relay").document("${entity.id}_w").set(webRelayDoc).await()
                 }
+                if (webSend.isSuccess) {
+                    anySaved = true
+                } else {
+                    lastError = webSend.exceptionOrNull()?.message ?: "Web fallback relay write failed."
+                    Log.e(TAG, "Web fallback relay send failed: $lastError")
+                }
             }
         }
 
-        // 3. Trigger contentless high-priority FCM push via Supabase Edge Function.
-        pushClient.notifyNewMessage(idToken, partnerUid).onFailure { err ->
-            Log.w(TAG, err.message ?: "Push trigger failed")
+        if (!anySaved) {
+            messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
+            _lastSendError.value = lastError ?: "Partner has no encryption key yet — ask partner to open ChatMate."
+            return
+        }
+
+        _lastSendError.value = null
+        messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
+
+        // 2c. Best-effort E2EE self-sync copy to my own active Web browsers (Phone Web / PC Web).
+        runCatching {
+            val mySnap = db.collection("users").document(myUid).get().await()
+            val myWebDevicesRaw = mySnap.get("webDevices") as? Map<*, *>
+            val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+            val ownTargets = myWebDevicesRaw?.entries?.mapNotNull { (devIdAny, infoAny) ->
+                val devId = devIdAny as? String ?: return@mapNotNull null
+                val info = infoAny as? Map<*, *> ?: return@mapNotNull null
+                val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+                if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
+                devId to pub
+            }?.take(5).orEmpty()
+
+            ownTargets.forEach { (devId, pubKey) ->
+                runCatching {
+                    val selfCipher = ecdhBridge.encrypt(
+                        plaintextJson = payload.toJsonString(),
+                        peerPublicKeySpkiBase64 = pubKey,
+                        messageId = entity.id
+                    )
+                    val selfRelayDoc = hashMapOf(
+                        "id" to entity.id,
+                        "senderUid" to myUid,
+                        "recipientUid" to myUid,
+                        "type" to payload.type.name,
+                        "encVersion" to "ecdh-v1",
+                        "isSelfSync" to true,
+                        "targetPlatform" to "web",
+                        "targetDeviceId" to devId,
+                        "senderEcdhPublicKey" to ecdhBridge.publicKeySpkiBase64,
+                        "ciphertext" to selfCipher,
+                        "mediaObjectPath" to (payload.mediaObjectPath ?: ""),
+                        "createdAt" to entity.timestamp,
+                        "expiresAt" to entity.expiresAt
+                    )
+                    db.collection("relay").document("${entity.id}_self_w_$devId").set(selfRelayDoc).await()
+                }
+            }
+        }
+
+        // 3. Trigger contentless high-priority FCM push via Supabase Edge Function (best-effort).
+        val pushToken = idToken ?: runCatching {
+            auth?.currentUser?.getIdToken(false)?.await()?.token
+        }.getOrNull()
+        if (pushToken != null) {
+            pushClient.notifyNewMessage(pushToken, partnerUid).onFailure { err ->
+                Log.w(TAG, err.message ?: "Push trigger failed")
+            }
         }
     }
 
@@ -842,6 +965,7 @@ class ChatRepository(
         val senderUid = data["senderUid"] as? String ?: return
         val ciphertext = data["ciphertext"] as? String ?: return
         val logicalId = (data["id"] as? String)?.takeIf { it.isNotBlank() } ?: docId
+        val isSelfSync = (data["isSelfSync"] as? Boolean == true) || senderUid == myUid
         val encVersion = data["encVersion"] as? String
         val senderEcdhPub = data["senderEcdhPublicKey"] as? String
         val createdAt = (data["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
@@ -849,84 +973,98 @@ class ChatRepository(
             ?: (createdAt + AppConfig.RELAY_EXPIRY_MILLIS)
         val mediaObjectPath = (data["mediaObjectPath"] as? String)?.takeIf { it.isNotBlank() }
 
-        // Already saved locally? Clean up relay doc and skip.
-        if (messageDao.getById(logicalId) != null) {
-            runCatching { db.collection("relay").document(docId).delete().await() }
-            return
-        }
-
-        val payload = runCatching {
-            val plainJson = if (encVersion == "ecdh-v1" && !senderEcdhPub.isNullOrBlank()) {
-                ecdhBridge.decrypt(ciphertext, senderEcdhPub, logicalId)
-            } else {
-                String(
-                    cryptoManager.decryptFromPartner(ciphertext, logicalId.toByteArray(Charsets.UTF_8)),
-                    Charsets.UTF_8
-                )
-            }
-            MessagePayload.fromJsonString(plainJson)
-        }.getOrNull() ?: return
-
-        val idToken = runCatching {
-            auth?.currentUser?.getIdToken(false)?.await()?.token
-        }.getOrNull()
-
-        // Download encrypted media bytes permanently into app-private filesDir/media/.
-        if (mediaObjectPath != null && idToken != null) {
-            val download = storageClient.downloadEncryptedObject(mediaObjectPath, idToken)
-            if (download.isSuccess) {
-                mediaStore.saveCiphertextBytes(logicalId, download.getOrThrow())
-                // Delete temporary encrypted object from Supabase Storage immediately after saving locally.
-                storageClient.deleteObject(mediaObjectPath, idToken)
-            } else {
-                // Retry on next sync; leave relay doc intact until download succeeds.
+        if (!inFlightRelayIds.add(docId)) return
+        try {
+            // Already saved locally? Clean up relay doc and skip.
+            if (messageDao.getById(logicalId) != null) {
+                runCatching { db.collection("relay").document(docId).delete().await() }
                 return
             }
-        }
 
-        val entity = MessageEntity(
-            id = logicalId,
-            senderUid = senderUid,
-            type = payload.type.name,
-            timestamp = createdAt,
-            status = MessageStatus.DELIVERED.name,
-            uploadProgress = 1f,
-            isDeleted = false,
-            expiresAt = expiresAt,
-            mediaObjectPath = mediaObjectPath,
-            encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), logicalId)
-        )
-        messageDao.insertIgnore(entity)
+            val payload = runCatching {
+                val plainJson = if (encVersion == "ecdh-v1" && !senderEcdhPub.isNullOrBlank()) {
+                    ecdhBridge.decrypt(ciphertext, senderEcdhPub, logicalId)
+                } else {
+                    String(
+                        cryptoManager.decryptFromPartner(ciphertext, logicalId.toByteArray(Charsets.UTF_8)),
+                        Charsets.UTF_8
+                    )
+                }
+                MessagePayload.fromJsonString(plainJson)
+            }.getOrNull() ?: return
 
-        // Acknowledge receipt and delete temporary relay document from Firestore.
-        runCatching { db.collection("relay").document(docId).delete().await() }
+            val idToken = runCatching {
+                auth?.currentUser?.getIdToken(false)?.await()?.token
+            }.getOrNull()
 
-        val eventId = UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
-        runCatching {
-            db.collection("events").document(eventId).set(
-                mapOf(
-                    "id" to eventId,
-                    "senderUid" to myUid,
-                    "recipientUid" to senderUid,
-                    "messageId" to logicalId,
-                    "eventType" to "DELIVERED",
-                    "createdAt" to now,
-                    "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
-                )
-            ).await()
-        }
+            // Download encrypted media bytes permanently into app-private filesDir/media/.
+            if (mediaObjectPath != null && idToken != null) {
+                val download = storageClient.downloadEncryptedObject(mediaObjectPath, idToken)
+                if (download.isSuccess) {
+                    mediaStore.saveCiphertextBytes(logicalId, download.getOrThrow())
+                    // Only the partner's copy deletes the temporary cloud object so self-sync copies can still fetch it.
+                    if (!isSelfSync) {
+                        storageClient.deleteObject(mediaObjectPath, idToken)
+                    }
+                } else if (!isSelfSync) {
+                    // Retry on next sync; leave relay doc intact until download succeeds.
+                    return
+                }
+            }
 
-        // Always show contentless "New message" notification, even while chat screen is open.
-        if (showNotification) {
-            NotificationHelper.showContentlessMessageNotification(context)
+            val entity = MessageEntity(
+                id = logicalId,
+                senderUid = senderUid,
+                type = payload.type.name,
+                timestamp = createdAt,
+                status = if (isSelfSync) MessageStatus.SENT.name else MessageStatus.DELIVERED.name,
+                uploadProgress = 1f,
+                isDeleted = false,
+                expiresAt = expiresAt,
+                mediaObjectPath = mediaObjectPath,
+                encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), logicalId)
+            )
+            messageDao.insertIgnore(entity)
+
+            // Acknowledge receipt and delete temporary relay document from Firestore.
+            runCatching { db.collection("relay").document(docId).delete().await() }
+
+            if (!isSelfSync) {
+                val eventId = UUID.randomUUID().toString()
+                val now = System.currentTimeMillis()
+                runCatching {
+                    db.collection("events").document(eventId).set(
+                        mapOf(
+                            "id" to eventId,
+                            "senderUid" to myUid,
+                            "recipientUid" to senderUid,
+                            "messageId" to logicalId,
+                            "eventType" to "DELIVERED",
+                            "createdAt" to now,
+                            "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
+                        )
+                    ).await()
+                }
+
+                // Always show contentless "New message" notification, even while chat screen is open.
+                if (showNotification) {
+                    NotificationHelper.showContentlessMessageNotification(context)
+                }
+            }
+        } finally {
+            inFlightRelayIds.remove(docId)
         }
     }
 
     private suspend fun handleIncomingEventDoc(eventId: String, data: Map<String, Any>) {
         val db = firestore ?: return
+        val myUid = _currentUid.value ?: return
+        // Leave Web-targeted self-sync events for our browsers to apply and delete.
+        if (data["targetPlatform"] as? String == "web") return
+
         val messageId = data["messageId"] as? String ?: return
         val eventType = data["eventType"] as? String ?: return
+        val isSelfSyncEvent = data["isSelfSync"] as? Boolean == true
 
         when (eventType) {
             "DELIVERED" -> messageDao.updateStatusIfNotDeleted(messageId, MessageStatus.DELIVERED.name)
@@ -937,7 +1075,55 @@ class ChatRepository(
                 mediaStore.deleteEncryptedMedia(messageId)
             }
         }
+
+        if (!isSelfSyncEvent && eventType in listOf("DELIVERED", "SEEN", "DELETE")) {
+            fanOutSelfSyncEventToOwnWebDevices(myUid, messageId, eventType)
+        }
+
         runCatching { db.collection("events").document(eventId).delete().await() }
+    }
+
+    private suspend fun fanOutSelfSyncEventToOwnWebDevices(
+        myUid: String,
+        messageId: String,
+        eventType: String
+    ) {
+        val db = firestore ?: return
+        runCatching {
+            val mySnap = db.collection("users").document(myUid).get().await()
+            val myWebDevicesRaw = mySnap.get("webDevices") as? Map<*, *> ?: return
+            val now = System.currentTimeMillis()
+            val cutoff = now - 30L * 24L * 60L * 60L * 1000L
+            val ownWebIds = myWebDevicesRaw.entries.mapNotNull { (devIdAny, infoAny) ->
+                val devId = devIdAny as? String ?: return@mapNotNull null
+                val info = infoAny as? Map<*, *> ?: return@mapNotNull null
+                val pub = (info["pubKey"] as? String)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val updatedAt = (info["updatedAt"] as? Number)?.toLong() ?: 0L
+                if (updatedAt > 0L && updatedAt < cutoff) return@mapNotNull null
+                devId
+            }.take(5)
+
+            ownWebIds.forEach { devId ->
+                runCatching {
+                    val selfEventId = "${messageId}_${eventType}_self_w_$devId"
+                    db.collection("events").document(selfEventId).set(
+                        mapOf(
+                            "id" to selfEventId,
+                            "senderUid" to myUid,
+                            "recipientUid" to myUid,
+                            "messageId" to messageId,
+                            "eventType" to eventType,
+                            "isSelfSync" to true,
+                            "targetPlatform" to "web",
+                            "targetDeviceId" to devId,
+                            "mediaObjectPath" to "",
+                            "createdAt" to now,
+                            "expiresAt" to (now + AppConfig.RELAY_EXPIRY_MILLIS)
+                        )
+                    ).await()
+                }
+            }
+        }
     }
 
     private fun checkNetworkConnected(): Boolean {

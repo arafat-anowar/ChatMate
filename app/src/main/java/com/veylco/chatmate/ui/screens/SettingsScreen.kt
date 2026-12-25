@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -111,6 +112,7 @@ fun SettingsScreen(
     var showPinDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf("All") }
 
     BackHandler(onBack = onBack)
 
@@ -130,10 +132,11 @@ fun SettingsScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Header
+        // Glassmorphic Header matching Web UI
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(ChatMateColors.SurfaceGlass)
                 .padding(horizontal = 8.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -148,11 +151,65 @@ fun SettingsScreen(
             Text(
                 text = "Settings",
                 style = MaterialTheme.typography.titleLarge,
-                color = ChatMateColors.TextPrimary
+                color = ChatMateColors.TextPrimary,
+                modifier = Modifier.weight(1f)
             )
+            Row(
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ChatMateColors.Online.copy(alpha = 0.12f))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.VerifiedUser,
+                    contentDescription = null,
+                    tint = ChatMateColors.Online,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Encrypted",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = ChatMateColors.Online
+                )
+            }
         }
 
-        HorizontalDivider(color = ChatMateColors.ReceivedBubble, thickness = 1.dp)
+        HorizontalDivider(color = ChatMateColors.BorderSubtle, thickness = 1.dp)
+
+        // Pill filter tabs matching Web UI
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf("All", "Profile", "Security", "Backup").forEach { label ->
+                val selected = activeTab == label
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (selected) ChatMateColors.Accent else ChatMateColors.Surface)
+                        .border(
+                            1.dp,
+                            if (selected) ChatMateColors.AccentBright else ChatMateColors.BorderSubtle,
+                            RoundedCornerShape(999.dp)
+                        )
+                        .clickable { activeTab = label }
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        ),
+                        color = if (selected) androidx.compose.ui.graphics.Color.White else ChatMateColors.TextSecondary
+                    )
+                }
+            }
+        }
 
         if (uiState.isBusy) {
             LinearProgressIndicator(
@@ -208,6 +265,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // Profile Card
+            if (activeTab == "All" || activeTab == "Profile") {
             SectionHeader("PROFILE")
             SectionCard {
                 Row(
@@ -225,7 +283,7 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .size(72.dp)
                                 .clip(CircleShape)
-                                .background(ChatMateColors.Accent),
+                                .background(ChatMateColors.AccentGradient),
                             contentAlignment = Alignment.Center
                         ) {
                             if (avatarBitmap != null) {
@@ -318,8 +376,10 @@ fun SettingsScreen(
                     onClick = { showPasswordDialog = true }
                 )
             }
+            }
 
             // Security Card
+            if (activeTab == "All" || activeTab == "Security") {
             SectionHeader("SECURITY")
             SectionCard {
                 SettingsSwitchRow(
@@ -376,8 +436,10 @@ fun SettingsScreen(
                     onClick = onOpenSafetyCode
                 )
             }
+            }
 
             // Encrypted Google Drive Backup Card
+            if (activeTab == "All" || activeTab == "Backup") {
             SectionHeader("GOOGLE DRIVE ENCRYPTED BACKUP")
             SectionCard {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -439,8 +501,10 @@ fun SettingsScreen(
                     onClick = onImportInstagram
                 )
             }
+            }
 
             // Account
+            if (activeTab == "All") {
             SectionHeader("ACCOUNT")
             SectionCard {
                 SettingsRow(
@@ -450,6 +514,7 @@ fun SettingsScreen(
                     tint = ChatMateColors.Danger,
                     onClick = onSignOut
                 )
+            }
             }
 
             Spacer(modifier = Modifier.height(20.dp))

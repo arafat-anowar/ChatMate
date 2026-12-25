@@ -42,7 +42,6 @@ class SupabaseStorageClient(
                 .url(url)
                 .addHeader("Authorization", "Bearer $firebaseIdToken")
                 .addHeader("apikey", AppConfig.supabaseAnonKey)
-                .addHeader("x-upsert", "true")
                 .post(body)
                 .build()
 
