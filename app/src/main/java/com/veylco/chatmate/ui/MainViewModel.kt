@@ -314,6 +314,11 @@ class MainViewModel(
         }
     }
 
+    fun showLinkedError(message: String) {
+        _linkedStatusIsError.value = true
+        _linkedStatusMessage.value = message
+    }
+
     fun approveQrLink(qrPayload: String) {
         viewModelScope.launch(Dispatchers.IO) {
             _isLinkingBrowser.value = true

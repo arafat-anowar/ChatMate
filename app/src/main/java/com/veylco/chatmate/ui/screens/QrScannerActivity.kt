@@ -4,8 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
-import android.view.View
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -40,6 +41,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -71,29 +74,31 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.google.zxing.BarcodeFormat
 import com.journeyapps.barcodescanner.BarcodeCallback
-import com.journeyapps.barcodescanner.DecoratedBarcodeView
+import com.journeyapps.barcodescanner.BarcodeView
+import com.journeyapps.barcodescanner.CameraPreview
 import com.journeyapps.barcodescanner.DefaultDecoderFactory
 import com.veylco.chatmate.ui.theme.ChatMateColors
 import com.veylco.chatmate.ui.theme.ChatMateTheme
 
 /**
- * Custom full-screen dark-purple QR scanner replacing the default ZXing CaptureActivity UI.
- * Returns scanned text via [EXTRA_QR_TEXT] with [Activity.RESULT_OK].
+ * Custom full-screen dark-purple QR scanner using ZXing BarcodeView directly.
+ * Never silently closes on camera denial or error — shows an actionable prompt instead.
  */
 class QrScannerActivity : ComponentActivity() {
 
-    private var barcodeViewRef: DecoratedBarcodeView? = null
+    private var barcodeViewRef: BarcodeView? = null
     private var hasPermission by mutableStateOf(false)
+    private var permissionDenied by mutableStateOf(false)
+    private var cameraErrorMsg by mutableStateOf<String?>(null)
     private var handledResult = false
 
     private val cameraPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             hasPermission = granted
+            permissionDenied = !granted
             if (granted) {
+                cameraErrorMsg = null
                 barcodeViewRef?.resume()
-            } else {
-                setResult(Activity.RESULT_CANCELED)
-                finish()
             }
         }
 
@@ -117,7 +122,23 @@ class QrScannerActivity : ComponentActivity() {
             ChatMateTheme {
                 QrScannerOverlayScreen(
                     hasPermission = hasPermission,
+                    permissionDenied = permissionDenied,
+                    cameraErrorMsg = cameraErrorMsg,
                     onBindView = { view -> barcodeViewRef = view },
+                    onCameraError = { msg -> cameraErrorMsg = msg },
+                    onOpenSettings = {
+                        runCatching {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", packageName, null)
+                                )
+                            )
+                        }
+                    },
+                    onRetryPermission = {
+                        cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                    },
                     onScanned = { value ->
                         if (!handledResult && value.isNotBlank()) {
                             handledResult = true
@@ -127,7 +148,9 @@ class QrScannerActivity : ComponentActivity() {
                         }
                     },
                     onClose = {
-                        setResult(Activity.RESULT_CANCELED)
+                        val err = cameraErrorMsg ?: if (permissionDenied) "Camera permission is required to scan QR code." else null
+                        val data = if (err != null) Intent().putExtra(EXTRA_QR_ERROR, err) else null
+                        setResult(Activity.RESULT_CANCELED, data)
                         finish()
                     }
                 )
@@ -137,28 +160,43 @@ class QrScannerActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (hasPermission) barcodeViewRef?.resume()
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        hasPermission = granted
+        if (granted) {
+            permissionDenied = false
+            runCatching { barcodeViewRef?.resume() }
+                .onFailure { err -> cameraErrorMsg = err.message ?: "Failed to open camera." }
+        }
     }
 
     override fun onPause() {
-        barcodeViewRef?.pause()
+        runCatching { barcodeViewRef?.pause() }
         super.onPause()
     }
 
     companion object {
         const val EXTRA_QR_TEXT = "extra_qr_text"
+        const val EXTRA_QR_ERROR = "extra_qr_error"
     }
 }
 
 @Composable
 private fun QrScannerOverlayScreen(
     hasPermission: Boolean,
-    onBindView: (DecoratedBarcodeView) -> Unit,
+    permissionDenied: Boolean,
+    cameraErrorMsg: String?,
+    onBindView: (BarcodeView) -> Unit,
+    onCameraError: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onRetryPermission: () -> Unit,
     onScanned: (String) -> Unit,
     onClose: () -> Unit
 ) {
     var torchOn by remember { mutableStateOf(false) }
-    var scannerView by remember { mutableStateOf<DecoratedBarcodeView?>(null) }
+    var scannerView by remember { mutableStateOf<BarcodeView?>(null) }
 
     val transition = rememberInfiniteTransition(label = "scanline")
     val scanProgress by transition.animateFloat(
@@ -173,7 +211,7 @@ private fun QrScannerOverlayScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            scannerView?.pause()
+            runCatching { scannerView?.pause() }
         }
     }
 
@@ -182,17 +220,27 @@ private fun QrScannerOverlayScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Live camera feed (default ZXing red laser & status bar completely hidden)
-        if (hasPermission) {
+        // Live camera preview via BarcodeView directly (stable on all Android/Samsung builds)
+        if (hasPermission && cameraErrorMsg == null) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    DecoratedBarcodeView(ctx).apply {
-                        barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
-                        viewFinder.visibility = View.GONE
-                        statusView.visibility = View.GONE
-                        setStatusText("")
-                        decodeSingle(
+                    BarcodeView(ctx).apply {
+                        decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                        cameraSettings = cameraSettings.apply {
+                            isAutoFocusEnabled = true
+                            isContinuousFocusEnabled = true
+                        }
+                        addStateListener(object : CameraPreview.StateListener {
+                            override fun previewSized() {}
+                            override fun previewStarted() {}
+                            override fun previewStopped() {}
+                            override fun cameraError(error: Exception?) {
+                                onCameraError(error?.message ?: "Could not start camera preview.")
+                            }
+                            override fun cameraClosed() {}
+                        })
+                        decodeContinuous(
                             BarcodeCallback { result ->
                                 val text = result?.text
                                 if (!text.isNullOrBlank()) {
@@ -200,9 +248,12 @@ private fun QrScannerOverlayScreen(
                                 }
                             }
                         )
-                        resume()
                         scannerView = this
                         onBindView(this)
+                        post {
+                            runCatching { resume() }
+                                .onFailure { err -> onCameraError(err.message ?: "Failed to start camera.") }
+                        }
                     }
                 }
             )
@@ -344,7 +395,7 @@ private fun QrScannerOverlayScreen(
                     val next = !torchOn
                     torchOn = next
                     runCatching {
-                        if (next) scannerView?.setTorchOn() else scannerView?.setTorchOff()
+                        scannerView?.setTorch(next)
                     }
                 },
                 modifier = Modifier
@@ -362,6 +413,45 @@ private fun QrScannerOverlayScreen(
                     tint = Color.White,
                     modifier = Modifier.size(20.dp)
                 )
+            }
+        }
+
+        if (!hasPermission || cameraErrorMsg != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 32.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0xE614141C))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(22.dp))
+                    .padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = if (cameraErrorMsg != null) "Camera unavailable" else "Camera permission required",
+                    color = Color.White,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = cameraErrorMsg ?: if (permissionDenied) {
+                        "Allow Camera permission for Screen Recorder in App Settings so you can scan ChatMate Web QR codes."
+                    } else {
+                        "Grant Camera permission to scan the QR code on ChatMate Web."
+                    },
+                    color = Color(0xFFB8B8C6),
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(
+                    onClick = if (permissionDenied) onOpenSettings else onRetryPermission,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ChatMateColors.Accent)
+                ) {
+                    Text(if (permissionDenied) "Open App Settings" else "Allow Camera", color = Color.White)
+                }
             }
         }
 

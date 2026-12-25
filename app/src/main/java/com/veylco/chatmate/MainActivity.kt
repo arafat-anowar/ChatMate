@@ -91,13 +91,19 @@ class MainActivity : FragmentActivity() {
     private val qrScanLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             app.lockManager.clearExternalFlowFlag()
-            if (result.resultCode != RESULT_OK) return@registerForActivityResult
+            if (result.resultCode != RESULT_OK) {
+                val err = result.data?.getStringExtra(QrScannerActivity.EXTRA_QR_ERROR)
+                if (!err.isNullOrBlank()) {
+                    viewModel.showLinkedError(err)
+                }
+                return@registerForActivityResult
+            }
             val contents = result.data
                 ?.getStringExtra(QrScannerActivity.EXTRA_QR_TEXT)
                 ?.trim()
                 ?.takeIf { it.isNotBlank() } ?: return@registerForActivityResult
             if (!contents.startsWith("chatmate-link://")) {
-                viewModel.showError("Not a valid ChatMate Web QR code.")
+                viewModel.showLinkedError("Not a valid ChatMate Web QR code.")
                 return@registerForActivityResult
             }
             pendingQrLinkPayload = contents
