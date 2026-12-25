@@ -43,7 +43,10 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.AlertDialog
@@ -79,6 +82,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.veylco.chatmate.data.MyProfile
 import com.veylco.chatmate.data.SyncCheckState
 import com.veylco.chatmate.data.SyncDiagnostics
@@ -123,7 +127,8 @@ fun SettingsScreen(
     hasPendingImport: Boolean,
     onImportInstagram: () -> Unit,
     onDismissStatus: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onOpenSearch: () -> Unit = {}
 ) {
     var showNameDialog by remember { mutableStateOf(false) }
     var showEmailDialog by remember { mutableStateOf(false) }
@@ -285,6 +290,20 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
+            // Chat Search (moved from header bar for a cleaner chat UI)
+            if (activeTab == "All") {
+                SectionHeader("CHAT")
+                SectionCard {
+                    SettingsRow(
+                        icon = Icons.Filled.Search,
+                        title = "Search messages",
+                        subtitle = "Find texts and files inside your conversation",
+                        tint = ChatMateColors.AccentBright,
+                        onClick = onOpenSearch
+                    )
+                }
+            }
+
             // Profile Card
             if (activeTab == "All" || activeTab == "Profile") {
             SectionHeader("PROFILE")
@@ -473,9 +492,9 @@ fun SettingsScreen(
                 }
             }
 
-            // Encrypted Google Drive Backup Card
+            // Auto Daily Backup Card (manual local backup & Instagram import removed)
             if (activeTab == "All" || activeTab == "Backup") {
-            SectionHeader("GOOGLE DRIVE ENCRYPTED BACKUP")
+            SectionHeader("AUTO BACKUP")
             SectionCard {
                 Column(modifier = Modifier.padding(16.dp)) {
                     val lastText = if (securitySettings.lastBackupAtMillis > 0L) {
@@ -485,7 +504,7 @@ fun SettingsScreen(
                         "Last backup: $dateStr · ${securitySettings.lastBackupMessageCount} msgs · " +
                             String.format(Locale.getDefault(), "%.2f MB", sizeMb.coerceAtLeast(0.01))
                     } else {
-                        "No backup created yet"
+                        "No auto-backup created yet"
                     }
                     Text(
                         text = lastText,
@@ -494,27 +513,35 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Your messages and media are encrypted on-device with AES-256-GCM using your backup password before saving to Google Drive (.cmbak). Even Google cannot read your chats.",
+                        text = "ChatMate automatically saves a rolling AES-256-GCM encrypted backup every 24h into your chosen Google Drive / synced folder.",
                         style = MaterialTheme.typography.labelSmall,
                         color = ChatMateColors.TextHint
                     )
                     Spacer(modifier = Modifier.height(14.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
-                            onClick = { showBackupDialog = true },
+                            onClick = {
+                                if (securitySettings.autoBackupEnabled) onDisableAutoBackup()
+                                else showAutoBackupDialog = true
+                            },
                             enabled = !uiState.isBusy,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = ChatMateColors.Accent),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (securitySettings.autoBackupEnabled) ChatMateColors.ReceivedBubble else ChatMateColors.Accent
+                            ),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Back up")
+                            Text(
+                                if (securitySettings.autoBackupEnabled) "Auto: ON" else "Enable Auto",
+                                color = if (securitySettings.autoBackupEnabled) Color(0xFF3DDC84) else Color.White
+                            )
                         }
                         Button(
                             onClick = { showRestoreDialog = true },
                             enabled = !uiState.isBusy,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = ChatMateColors.ReceivedBubble),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -524,34 +551,6 @@ fun SettingsScreen(
                         }
                     }
                 }
-                CardDivider()
-                SettingsRow(
-                    icon = Icons.Filled.CloudUpload,
-                    title = "Auto daily backup",
-                    subtitle = if (securitySettings.autoBackupEnabled) {
-                        "ON · Daily E2EE .cmbak saved to your selected folder (tap to disable)"
-                    } else {
-                        "OFF · Pick a Google Drive / synced folder once for daily backups"
-                    },
-                    onClick = {
-                        if (securitySettings.autoBackupEnabled) {
-                            onDisableAutoBackup()
-                        } else {
-                            showAutoBackupDialog = true
-                        }
-                    }
-                )
-                CardDivider()
-                SettingsRow(
-                    icon = Icons.Filled.Download,
-                    title = "Import Instagram chat",
-                    subtitle = if (hasPendingImport) {
-                        "Import bundle found — tap to encrypt & import"
-                    } else {
-                        "Import exported Instagram messages into ChatMate"
-                    },
-                    onClick = onImportInstagram
-                )
             }
             }
 
@@ -1095,26 +1094,50 @@ private fun DarkTextField(
     isPassword: Boolean = false,
     keyboardType: KeyboardType = KeyboardType.Text
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        singleLine = true,
-        label = { Text(label) },
-        visualTransformation = if (isPassword) {
-            PasswordVisualTransformation()
-        } else {
-            androidx.compose.ui.text.input.VisualTransformation.None
-        },
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = ChatMateColors.TextPrimary,
-            unfocusedTextColor = ChatMateColors.TextPrimary,
-            focusedBorderColor = ChatMateColors.Accent,
-            unfocusedBorderColor = ChatMateColors.Border,
-            focusedLabelColor = ChatMateColors.Accent,
-            unfocusedLabelColor = ChatMateColors.TextHint,
-            cursorColor = ChatMateColors.Accent
-        ),
-        modifier = Modifier.fillMaxWidth()
-    )
+    var passwordVisible by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.Medium,
+                fontSize = 12.sp
+            ),
+            color = ChatMateColors.TextSecondary,
+            modifier = Modifier.padding(start = 4.dp)
+        )
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            visualTransformation = if (isPassword && !passwordVisible) {
+                PasswordVisualTransformation()
+            } else {
+                androidx.compose.ui.text.input.VisualTransformation.None
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+            trailingIcon = if (isPassword) {
+                {
+                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                        Icon(
+                            imageVector = if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                            contentDescription = if (passwordVisible) "Hide password" else "Show password",
+                            tint = ChatMateColors.TextHint,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+            } else null,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = ChatMateColors.TextPrimary,
+                unfocusedTextColor = ChatMateColors.TextPrimary,
+                focusedContainerColor = Color(0xFF1B1B24),
+                unfocusedContainerColor = Color(0xFF17171F),
+                focusedBorderColor = ChatMateColors.AccentBright,
+                unfocusedBorderColor = Color.White.copy(alpha = 0.09f),
+                cursorColor = ChatMateColors.AccentBright
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
 }

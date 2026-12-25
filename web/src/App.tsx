@@ -3036,10 +3036,7 @@ export const App: React.FC = () => {
         onDeleteMessage={handleDeleteMessage}
         onRetryMessage={(id) => retryPendingMessage(id, true)}
         sendError={sendError}
-        quotaWarning={(() => {
-          const q = getQuotaSnapshot();
-          return q.isWarning ? `Firestore free quota ≥70%: ${q.summaryLine}` : null;
-        })()}
+        quotaWarning={null}
       />
 
       {showRestorePrompt && (

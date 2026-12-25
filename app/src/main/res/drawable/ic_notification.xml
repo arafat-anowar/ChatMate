@@ -3,7 +3,8 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
+    <!-- Clean minimal circle notification icon -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M12,20.5C12,20.5 4,15.3 4,9.2C4,6.4 6.2,4.3 8.8,4.3C10.3,4.3 11.4,5.1 12,6.2C12.6,5.1 13.7,4.3 15.2,4.3C17.8,4.3 20,6.4 20,9.2C20,15.3 12,20.5 12,20.5Z" />
+        android:pathData="M12,3A9,9 0 1,0 12,21A9,9 0 1,0 12,3ZM12,7.2A4.8,4.8 0 1,1 12,16.8A4.8,4.8 0 1,1 12,7.2Z" />
 </vector>

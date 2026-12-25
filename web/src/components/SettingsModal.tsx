@@ -153,11 +153,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: 'all', label: 'All' },
     { id: 'profile', label: 'Profile' },
-    { id: 'backup', label: 'Sync' },
   ];
 
   const showProfileSection = tab === 'all' || tab === 'profile';
-  const showBackupSection = tab === 'all' || tab === 'backup';
 
   return (
     <div className="workspace-root" style={{ justifyContent: 'center' }}>
@@ -465,116 +463,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }}
                     >
                       Update password
-                    </button>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-
-          {showBackupSection && (
-            <>
-              {sectionLabel('IMPORT INSTAGRAM BACKUP FOLDER')}
-              <div style={{ ...cardStyle, padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <div style={{ fontSize: '12px', lineHeight: '17px', color: 'var(--hint)' }}>
-                  Select your Instagram export chat folder (contains <code>message_1.json</code>, etc.). Bangla text &amp; emojis are auto-decoded and stored locally in this browser (zero cloud history).
-                </div>
-                <input
-                  ref={igFolderRef}
-                  type="file"
-                  multiple
-                  {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-                  style={{ display: 'none' }}
-                  onChange={async (e) => {
-                    if (!e.target.files?.length) return;
-                    setIgError(null);
-                    try {
-                      const b = await onParseInstagramFiles(e.target.files);
-                      setIgBundle(b);
-                      setIgMyName(b.participants[0] || '');
-                    } catch (err) {
-                      setIgError(err instanceof Error ? err.message : 'Could not read folder.');
-                    }
-                    e.target.value = '';
-                  }}
-                />
-                <input
-                  ref={igFilesRef}
-                  type="file"
-                  multiple
-                  accept=".json,application/json"
-                  style={{ display: 'none' }}
-                  onChange={async (e) => {
-                    if (!e.target.files?.length) return;
-                    setIgError(null);
-                    try {
-                      const b = await onParseInstagramFiles(e.target.files);
-                      setIgBundle(b);
-                      setIgMyName(b.participants[0] || '');
-                    } catch (err) {
-                      setIgError(err instanceof Error ? err.message : 'Could not read files.');
-                    }
-                    e.target.value = '';
-                  }}
-                />
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    style={{ flex: 1, height: '40px' }}
-                    onClick={() => igFolderRef.current?.click()}
-                  >
-                    Select folder
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    style={{ flex: 1, height: '40px' }}
-                    onClick={() => igFilesRef.current?.click()}
-                  >
-                    Select JSON files
-                  </button>
-                </div>
-                {igError && (
-                  <div style={{ fontSize: '12px', color: 'var(--danger)' }}>{igError}</div>
-                )}
-                {igBundle && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
-                    <div style={{ fontSize: '12.5px', color: 'var(--text)' }}>
-                      Found <strong>{igBundle.rawMessages.length}</strong> messages. Which participant is <strong>you</strong>?
-                    </div>
-                    <select
-                      className="field-input"
-                      style={{ height: '40px' }}
-                      value={igMyName}
-                      onChange={(e) => setIgMyName(e.target.value)}
-                    >
-                      {igBundle.participants.map((p) => (
-                        <option key={p} value={p} style={{ background: '#121216', color: '#fff' }}>
-                          {p}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ height: '40px' }}
-                      disabled={syncBusy}
-                      onClick={async () => {
-                        setSyncBusy(true);
-                        setSyncProgress('Importing…');
-                        try {
-                          await onImportInstagramBundle(igBundle, igMyName, (done, total, label) =>
-                            setSyncProgress(label || `Uploading ${done} / ${total}…`)
-                          );
-                          setIgBundle(null);
-                        } finally {
-                          setSyncBusy(false);
-                          setSyncProgress(null);
-                        }
-                      }}
-                    >
-                      {syncProgress || (historySyncEnabled ? 'Import & Sync to Firestore' : 'Import locally')}
                     </button>
                   </div>
                 )}

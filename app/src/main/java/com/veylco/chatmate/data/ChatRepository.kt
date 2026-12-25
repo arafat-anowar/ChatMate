@@ -1292,15 +1292,77 @@ class ChatRepository(
         val uid = auth?.currentUser?.uid ?: return
         if (!AppConfig.isAllowedUser(uid)) return
         _currentUid.value = uid
-        val db = firestore ?: return
-        val relayDocs = runCatching {
-            db.collection("relay")
-                .whereEqualTo("recipientUid", uid)
-                .get()
-                .await()
-        }.getOrNull()
-        relayDocs?.documents?.forEach { doc ->
-            handleIncomingRelayDoc(uid, doc.id, doc.data ?: return@forEach, showNotification)
+
+        // 1. Pull directly from Cloudflare D1 ephemeral relay (works even when app is closed / backgrounded!)
+        val token = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+        if (token != null) {
+            val pollRes = cfChatClient.pollAll("android", token).getOrNull()
+            val envs = pollRes?.envelopes.orEmpty()
+            if (envs.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                val partnerUid = AppConfig.partnerUidFor(uid)
+                val ackIds = mutableListOf<String>()
+                val deliveredIds = mutableListOf<String>()
+                for (env in envs) {
+                    val payload = runCatching {
+                        MessagePayload.fromJsonString(
+                            ecdhBridge.decrypt(env.ciphertext, env.senderPubKey, env.logicalId)
+                        )
+                    }.getOrNull()
+                    if (payload == null) {
+                        ackIds.add(env.id)
+                        continue
+                    }
+                    val mediaPath = payload.mediaObjectPath ?: env.mediaObjectPath.takeIf { it.isNotBlank() }
+                    if (mediaPath != null && !mediaStore.hasEncryptedMedia(env.logicalId)) {
+                        val dl = storageClient.downloadEncryptedObject(mediaPath, token)
+                        if (dl.isSuccess) {
+                            mediaStore.saveCiphertextBytes(env.logicalId, dl.getOrThrow())
+                        } else {
+                            continue
+                        }
+                    }
+                    ackIds.add(env.id)
+                    val entity = MessageEntity(
+                        id = env.logicalId,
+                        senderUid = env.senderUid,
+                        type = payload.type.name,
+                        timestamp = env.createdAt.takeIf { it > 0L } ?: now,
+                        status = if (env.isSelfSync || env.senderUid == uid) MessageStatus.SENT.name else MessageStatus.DELIVERED.name,
+                        uploadProgress = 1f,
+                        isDeleted = false,
+                        expiresAt = env.expiresAt.takeIf { it > 0L } ?: (now + AppConfig.RELAY_EXPIRY_MILLIS),
+                        mediaObjectPath = mediaPath,
+                        encryptedPayload = cryptoManager.encryptLocal(payload.toJsonString(), env.logicalId)
+                    )
+                    messageDao.insertIgnore(entity)
+                    if (!env.isSelfSync && env.senderUid != uid) {
+                        deliveredIds.add(env.logicalId)
+                        if (showNotification) {
+                            NotificationHelper.showContentlessMessageNotification(context)
+                        }
+                    }
+                }
+                if (ackIds.isNotEmpty()) {
+                    cfChatClient.ackRelayEnvelopes(ackIds, token)
+                }
+                if (deliveredIds.isNotEmpty() && partnerUid != null) {
+                    val targets = cachedCfPartnerDevices.ifEmpty {
+                        listOf(com.veylco.chatmate.data.remote.CfDeviceInfo("android", "android", "", now))
+                    }
+                    val evs = targets.map { dev ->
+                        org.json.JSONObject().apply {
+                            put("id", UUID.randomUUID().toString())
+                            put("recipientUid", partnerUid)
+                            put("targetDeviceId", dev.deviceId)
+                            put("eventType", "DELIVERED")
+                            put("messageIds", org.json.JSONArray(deliveredIds))
+                            put("isSelfSync", false)
+                        }
+                    }
+                    cfChatClient.sendRelayEvents(evs, token)
+                }
+            }
         }
     }
 

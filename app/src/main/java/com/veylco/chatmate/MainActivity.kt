@@ -68,6 +68,7 @@ class MainActivity : FragmentActivity() {
     private var pendingRestorePassphrase: String? = null
     private var pendingAutoBackupPassphrase: String? = null
     private var pendingQrLinkPayload by mutableStateOf<String?>(null)
+    private var pendingOpenSearch by mutableStateOf(false)
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -313,7 +314,11 @@ class MainActivity : FragmentActivity() {
                                 viewModel.startInstagramImport()
                             },
                             onDismissStatus = viewModel::dismissSettingsStatus,
-                            onSignOut = viewModel::signOut
+                            onSignOut = viewModel::signOut,
+                            onOpenSearch = {
+                                pendingOpenSearch = true
+                                viewModel.closeSettings()
+                            }
                         )
 
                         pendingCropPhotoUri?.let { cropUri ->
@@ -378,7 +383,9 @@ class MainActivity : FragmentActivity() {
                                 viewModel.checkPendingImport()
                                 viewModel.markSeenNow()
                                 viewModel.checkAutoRestorePrompt()
-                            }
+                            },
+                            openSearchOnLaunch = pendingOpenSearch,
+                            onSearchOpened = { pendingOpenSearch = false }
                         )
                     }
                 }

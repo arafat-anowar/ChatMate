@@ -21,51 +21,37 @@ import androidx.compose.ui.unit.sp
  * Switching [ChatMateColors.isDark] recomposes the entire app immediately.
  */
 object ChatMateColors {
-    var isDark by mutableStateOf(true)
-        private set
+    // Locked to sleek Dark-Purple Glass theme (light mode removed)
+    val isDark: Boolean = true
 
-    fun loadTheme(context: Context) {
-        val prefs = context.getSharedPreferences("chatmate_wa_prefs", Context.MODE_PRIVATE)
-        isDark = prefs.getBoolean("dark_mode", true)
-    }
+    fun loadTheme(context: Context) { /* always dark */ }
+    fun toggleTheme(context: Context) { /* always dark */ }
+    fun setTheme(context: Context, dark: Boolean) { /* always dark */ }
 
-    fun toggleTheme(context: Context) {
-        setTheme(context, !isDark)
-    }
+    val Background: Color = Color(0xFF000000)
+    val BackgroundElevated: Color = Color(0xFF0A0A0D)
+    val Surface: Color = Color(0xFF121216)
+    val SurfaceHover: Color = Color(0xFF1A1A21)
+    val SurfaceGlass: Color = Color(0xE00C0C12)
+    val ReceivedBubble: Color = Color(0xFF222228)
+    val SentBubble: Color = Color(0xFF524FE2)
+    val SentText: Color = Color(0xFFF5F5F7)
+    val Border: Color = Color(0xFF2C2C35)
+    val BorderSubtle: Color = Color(0x14FFFFFF)
+    val Accent: Color = Color(0xFF524FE2)
+    val AccentBright: Color = Color(0xFF706BF5)
+    val AccentDeep: Color = Color(0xFF4B48D6)
+    val AccentEnd: Color = Color(0xFF665EE9)
+    val TextPrimary: Color = Color(0xFFF5F5F7)
+    val TextSecondary: Color = Color(0xFFC9C9D1)
+    val TextHint: Color = Color(0xFF8F8F9B)
+    val Danger: Color = Color(0xFFFF5C5C)
+    val DangerBg: Color = Color(0x24FF5C5C)
+    val Online: Color = Color(0xFF3DDC84)
+    val TickBlue: Color = Color(0xFF34B7F1)
+    val StarGold: Color = Color(0xFFF5B301)
 
-    fun setTheme(context: Context, dark: Boolean) {
-        isDark = dark
-        context.getSharedPreferences("chatmate_wa_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("dark_mode", dark)
-            .apply()
-    }
-
-    val Background: Color get() = if (isDark) Color(0xFF000000) else Color(0xFFF6F6FB)
-    val BackgroundElevated: Color get() = if (isDark) Color(0xFF0A0A0D) else Color(0xFFEFEFF8)
-    val Surface: Color get() = if (isDark) Color(0xFF121216) else Color(0xFFFFFFFF)
-    val SurfaceHover: Color get() = if (isDark) Color(0xFF1A1A21) else Color(0xFFF2F2FA)
-    val SurfaceGlass: Color get() = if (isDark) Color(0xCC0C0C10) else Color(0xDCFFFFFF)
-    val ReceivedBubble: Color get() = if (isDark) Color(0xFF222228) else Color(0xFFECECF5)
-    val SentBubble: Color get() = Color(0xFF524FE2)
-    val SentText: Color get() = Color(0xFFF5F5F7)
-    val Border: Color get() = if (isDark) Color(0xFF2C2C35) else Color(0xFFD9D9EA)
-    val BorderSubtle: Color get() = if (isDark) Color(0x14FFFFFF) else Color(0x1412121C)
-    val Accent: Color get() = Color(0xFF524FE2)
-    val AccentBright: Color get() = if (isDark) Color(0xFF706BF5) else Color(0xFF665EE9)
-    val AccentDeep: Color get() = Color(0xFF4B48D6)
-    val AccentEnd: Color get() = Color(0xFF665EE9)
-    val TextPrimary: Color get() = if (isDark) Color(0xFFF5F5F7) else Color(0xFF12121C)
-    val TextSecondary: Color get() = if (isDark) Color(0xFFC9C9D1) else Color(0xFF3C3C4F)
-    val TextHint: Color get() = if (isDark) Color(0xFF8F8F9B) else Color(0xFF6B6B80)
-    val Danger: Color get() = if (isDark) Color(0xFFFF5C5C) else Color(0xFFE03E52)
-    val DangerBg: Color get() = if (isDark) Color(0x24FF5C5C) else Color(0x1EE03E52)
-    val Online: Color get() = if (isDark) Color(0xFF3DDC84) else Color(0xFF16A34A)
-    val TickBlue: Color get() = Color(0xFF34B7F1)
-    val StarGold: Color get() = Color(0xFFF5B301)
-
-    val AccentGradient: Brush
-        get() = Brush.linearGradient(colors = listOf(AccentDeep, AccentEnd))
+    val AccentGradient: Brush = Brush.linearGradient(colors = listOf(AccentDeep, AccentEnd))
 }
 
 @Composable
