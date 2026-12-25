@@ -154,13 +154,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'all', label: 'All' },
     { id: 'status', label: 'Status' },
     { id: 'profile', label: 'Profile' },
-    { id: 'security', label: 'Security' },
-    { id: 'backup', label: 'Backup' },
+    { id: 'backup', label: 'Sync' },
   ];
 
   const showStatusSection = tab === 'all' || tab === 'status';
   const showProfileSection = tab === 'all' || tab === 'profile';
-  const showSecuritySection = tab === 'all' || tab === 'security';
   const showBackupSection = tab === 'all' || tab === 'backup';
 
   useEffect(() => {
@@ -587,114 +585,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </>
           )}
 
-          {showSecuritySection && (
-            <>
-              {sectionLabel('SECURITY')}
-              <div style={cardStyle}>
-                <div
-                  className="settings-row"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => {
-                    if (!security.pinEnabled && !security.hasPinSet) {
-                      setShowPin(true);
-                    } else {
-                      onTogglePin(!security.pinEnabled);
-                    }
-                  }}
-                >
-                  <Lock size={19} color="#706bf5" />
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: '14.5px', fontWeight: 500 }}>App PIN lock</div>
-                    <div style={{ fontSize: '12px', color: 'var(--hint)' }}>
-                      {security.pinEnabled
-                        ? `${security.pinLength}-digit PIN · keypad shuffles randomly`
-                        : 'Protect ChatMate Web with a custom shuffled PIN'}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={security.pinEnabled}
-                    className={`toggle-switch ${security.pinEnabled ? 'on' : ''}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (!security.pinEnabled && !security.hasPinSet) {
-                        setShowPin(true);
-                      } else {
-                        onTogglePin(!security.pinEnabled);
-                      }
-                    }}
-                  >
-                    <span className="thumb" />
-                  </button>
-                </div>
-
-                {showPin && (
-                  <div style={{ padding: '0 16px 14px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <input
-                      className="field-input"
-                      style={{ height: '42px' }}
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={pin1}
-                      onChange={(e) => setPin1(e.target.value.replace(/\D/g, ''))}
-                      placeholder="Enter 4 or 6 digit PIN"
-                    />
-                    <input
-                      className="field-input"
-                      style={{ height: '42px' }}
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={6}
-                      value={pin2}
-                      onChange={(e) => setPin2(e.target.value.replace(/\D/g, ''))}
-                      placeholder="Confirm PIN"
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ height: '42px' }}
-                      onClick={async () => {
-                        if (pin1 === pin2 && (pin1.length === 4 || pin1.length === 6)) {
-                          await onSavePin(pin1);
-                          setPin1('');
-                          setPin2('');
-                          setShowPin(false);
-                        }
-                      }}
-                    >
-                      Save PIN
-                    </button>
-                  </div>
-                )}
-
-                {security.hasPinSet && (
-                  <>
-                    {divider}
-                    <button type="button" className="settings-row" onClick={() => setShowPin((v) => !v)}>
-                      <KeyRound size={19} color="#706bf5" />
-                      <div style={{ flex: 1 }}>
-                        <div style={{ fontSize: '14.5px', fontWeight: 500 }}>Change PIN</div>
-                        <div style={{ fontSize: '12px', color: 'var(--hint)' }}>
-                          Keypad digits shuffle randomly on every lock
-                        </div>
-                      </div>
-                      <ChevronRight size={17} color="#8f8f9b" />
-                    </button>
-                    {divider}
-                    <button type="button" className="settings-row" onClick={onRemovePin}>
-                      <Trash2 size={19} color="#ff5c5c" />
-                      <div style={{ flex: 1, color: 'var(--danger)', fontSize: '14.5px', fontWeight: 500 }}>
-                        Remove PIN
-                      </div>
-                    </button>
-                  </>
-                )}
-              </div>
-            </>
-          )}
-
           {showBackupSection && (
             <>
               {sectionLabel('CLOUD HISTORY SYNC (OPTION B · E2EE FIRESTORE)')}
@@ -912,101 +802,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }}
                     >
                       {syncProgress || (historySyncEnabled ? 'Import & Sync to Firestore' : 'Import locally')}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {sectionLabel('ENCRYPTED BACKUP (.CMBAK · ANDROID COMPATIBLE)')}
-              <div style={{ ...cardStyle, padding: '18px 16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--text)' }}>
-                  {backupMeta
-                    ? `Last backup: ${new Date(backupMeta.lastBackupAt).toLocaleString()} · ${backupMeta.lastBackupMessageCount} msgs`
-                    : 'No web backup created yet'}
-                </div>
-                <div style={{ fontSize: '12.5px', lineHeight: '18px', color: 'var(--hint)' }}>
-                  AES-256-GCM encrypted directly in your browser using PBKDF2-SHA256. Restore Google Drive <code>.cmbak</code> backups created on either Android or Web.
-                </div>
-                <div style={{ display: 'flex', gap: '10px' }}>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    style={{ flex: 1, height: '42px' }}
-                    onClick={() => {
-                      setShowBackup((v) => !v);
-                      setShowRestore(false);
-                    }}
-                  >
-                    <CloudUpload size={16} /> Back up
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    style={{ flex: 1, height: '42px' }}
-                    onClick={() => {
-                      setShowRestore((v) => !v);
-                      setShowBackup(false);
-                    }}
-                  >
-                    <CloudDownload size={16} /> Restore
-                  </button>
-                </div>
-
-                {showBackup && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <input
-                      className="field-input"
-                      style={{ height: '42px' }}
-                      type="password"
-                      value={backupPwd}
-                      onChange={(e) => setBackupPwd(e.target.value)}
-                      placeholder="Backup password (min 6 chars)"
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ height: '42px' }}
-                      onClick={async () => {
-                        await onExportBackup(backupPwd);
-                        setBackupPwd('');
-                        setShowBackup(false);
-                      }}
-                    >
-                      Download encrypted .cmbak
-                    </button>
-                  </div>
-                )}
-
-                {showRestore && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <input
-                      type="file"
-                      accept=".cmbak,application/octet-stream"
-                      onChange={(e) => setRestoreFile(e.target.files?.[0] ?? null)}
-                      style={{ fontSize: '12px', color: 'var(--hint)' }}
-                    />
-                    <input
-                      className="field-input"
-                      style={{ height: '42px' }}
-                      type="password"
-                      value={restorePwd}
-                      onChange={(e) => setRestorePwd(e.target.value)}
-                      placeholder="Backup password"
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ height: '42px' }}
-                      disabled={!restoreFile}
-                      onClick={async () => {
-                        if (!restoreFile) return;
-                        await onRestoreBackup(restoreFile, restorePwd);
-                        setRestorePwd('');
-                        setRestoreFile(null);
-                        setShowRestore(false);
-                      }}
-                    >
-                      Decrypt &amp; restore
                     </button>
                   </div>
                 )}

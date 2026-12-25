@@ -3,7 +3,7 @@ import {
   EmailAuthProvider,
   onAuthStateChanged,
   reauthenticateWithCredential,
-  signInWithEmailAndPassword,
+  signInWithCustomToken,
   signOut as firebaseSignOut,
   updatePassword,
   verifyBeforeUpdateEmail,
@@ -56,7 +56,6 @@ export const App: React.FC = () => {
   const [authReady, setAuthReady] = useState(!auth);
   const [authSlow, setAuthSlow] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [loginLoading, setLoginLoading] = useState(false);
 
   const [security, setSecurity] = useState<WebSecuritySettings>(() => loadSecuritySettings());
   const [isLocked, setIsLocked] = useState(() => loadSecuritySettings().pinEnabled);
@@ -80,6 +79,12 @@ export const App: React.FC = () => {
   const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostics | null>(null);
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
   const [historyKey, setHistoryKey] = useState<string | null>(() => getSavedHistoryKeyBase64());
+  const [showRestorePrompt, setShowRestorePrompt] = useState(false);
+  const [restorePromptDismissed, setRestorePromptDismissed] = useState(false);
+  const [restorePromptInput, setRestorePromptInput] = useState('');
+  const [restorePromptBusy, setRestorePromptBusy] = useState(false);
+  const [restorePromptProgress, setRestorePromptProgress] = useState<string | null>(null);
+  const [restorePromptError, setRestorePromptError] = useState<string | null>(null);
 
   const typingActiveRef = useRef(false);
   const lastTypingSentRef = useRef(0);
@@ -657,33 +662,6 @@ export const App: React.FC = () => {
     };
   }, [uid, setPresence]);
 
-  const handleLogin = async (email: string, password: string) => {
-    if (!auth) {
-      clearSensitiveSessionState();
-      setLoginError('Add your Firebase Web config to web/.env.local first.');
-      return;
-    }
-    setLoginLoading(true);
-    setLoginError(null);
-    try {
-      const cred = await signInWithEmailAndPassword(auth, email, password);
-      if (!isAllowedUser(cred.user.uid)) {
-        await firebaseSignOut(auth).catch(() => undefined);
-        await clearAllMessages().catch(() => undefined);
-        clearSensitiveSessionState();
-        setLoginError('This account is not authorized for ChatMate.');
-      } else if (security.pinEnabled) {
-        setIsLocked(true);
-        setLockEpoch((e) => e + 1);
-      }
-    } catch (err) {
-      clearSensitiveSessionState();
-      setLoginError(err instanceof Error ? err.message : 'Sign in failed.');
-    } finally {
-      setLoginLoading(false);
-    }
-  };
-
   const handleDraftChange = (text: string) => {
     if (!uid) return;
     if (typingIdleTimerRef.current) window.clearTimeout(typingIdleTimerRef.current);
@@ -1113,26 +1091,34 @@ export const App: React.FC = () => {
   }, [uid, historyKey, isDemoMode]);
 
   const restoreMessagesFromR2Archive = useCallback(async (
-    onProgress?: (label: string) => void
+    onProgress?: (label: string) => void,
+    overrideKey?: string,
+    allowMissing?: boolean
   ): Promise<number> => {
-    if (!uid || !db || !historyKey || isDemoMode) {
+    const activeKey = overrideKey || historyKey;
+    if (!uid || !db || !activeKey || isDemoMode) {
       throw new Error('Enable Cloud History Sync passphrase first.');
     }
     if (!isR2Configured()) {
+      if (allowMissing) return 0;
       throw new Error('Cloudflare R2 is not configured (add VITE_R2_WORKER_URL).');
     }
     onProgress?.('Reading archive index…');
     const archSnap = await getDoc(doc(db, 'history', HISTORY_ARCHIVE_ID));
     recordFirestoreReads(1);
     if (!archSnap.exists()) {
+      if (allowMissing) return 0;
       throw new Error('No R2 history archive found yet.');
     }
     const ct = String(archSnap.data().ciphertext || '');
-    const parsed = JSON.parse(await decryptHistoryPayload(ct, HISTORY_ARCHIVE_ID, historyKey)) as {
+    const parsed = JSON.parse(await decryptHistoryPayload(ct, HISTORY_ARCHIVE_ID, activeKey)) as {
       archives?: Array<{ archiveId: string; objectPath: string; count: number; createdAt: number }>;
     };
     const archives = Array.isArray(parsed.archives) ? parsed.archives : [];
-    if (archives.length === 0) throw new Error('R2 history archive list is empty.');
+    if (archives.length === 0) {
+      if (allowMissing) return 0;
+      throw new Error('R2 history archive list is empty.');
+    }
 
     const token = await auth?.currentUser?.getIdToken(false);
     if (!token) throw new Error('Auth token unavailable. Sign in again.');
@@ -1144,7 +1130,7 @@ export const App: React.FC = () => {
       onProgress?.(`Downloading archive ${idx + 1}/${archives.length} from R2…`);
       const encBytes = await downloadEncryptedMedia(entry.objectPath, token);
       onProgress?.(`Decrypting archive ${idx + 1}/${archives.length}…`);
-      const jsonText = await decryptArchiveBytes(encBytes, entry.archiveId, historyKey);
+      const jsonText = await decryptArchiveBytes(encBytes, entry.archiveId, activeKey);
       const rows = JSON.parse(jsonText) as Array<Record<string, unknown>>;
       const converted: StoredMessage[] = [];
       for (const r of rows) {
@@ -1179,6 +1165,28 @@ export const App: React.FC = () => {
     setMessages(await getAllMessages());
     return totalRestored;
   }, [uid, historyKey, isDemoMode]);
+
+  const handleQrLinked = useCallback(async (
+    linkedUid: string,
+    customToken: string,
+    historyKeyBase64: string | null
+  ) => {
+    if (!auth) throw new Error('Firebase Web config is missing.');
+    if (!isAllowedUser(linkedUid)) {
+      throw new Error('This account is not authorized for ChatMate.');
+    }
+    setLoginError(null);
+    await signInWithCustomToken(auth, customToken);
+    if (historyKeyBase64) {
+      saveHistoryKeyBase64(historyKeyBase64);
+      resetLastHistorySyncMs();
+      setHistoryKey(historyKeyBase64);
+      setRestorePromptDismissed(true);
+      setShowRestorePrompt(false);
+      // Automatically pull R2 archive into IndexedDB right after QR link
+      void restoreMessagesFromR2Archive(undefined, historyKeyBase64, true).catch(() => undefined);
+    }
+  }, [restoreMessagesFromR2Archive]);
 
   const uploadMessagesToHistoryBatch = useCallback(async (
     list: StoredMessage[],
@@ -1293,7 +1301,7 @@ export const App: React.FC = () => {
     return newlyUploaded;
   }, [uid, historyKey, isDemoMode]);
 
-  const enableHistorySyncWithPassphrase = useCallback(async (passphrase: string) => {
+  const enableHistorySyncWithPassphrase = useCallback(async (passphrase: string): Promise<string> => {
     const pUid = uid ? partnerUidFor(uid) : null;
     if (!uid || !db || !pUid) throw new Error('Sign in first.');
     const derived = await deriveHistoryKeyBase64(passphrase, uid, pUid);
@@ -1324,8 +1332,30 @@ export const App: React.FC = () => {
     saveHistoryKeyBase64(derived);
     resetLastHistorySyncMs();
     setHistoryKey(derived);
+    setShowRestorePrompt(false);
     showStatus('Cloud History Sync enabled! Syncing encrypted messages in the background…');
+    return derived;
   }, [uid]);
+
+  // Auto-prompt for Sync Passphrase on a new browser/device when cloud history exists (1 read)
+  useEffect(() => {
+    if (!uid || !db || historyKey || isDemoMode || restorePromptDismissed) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const snap = await getDoc(doc(db!, 'history', HISTORY_CANARY_ID));
+        recordFirestoreReads(1);
+        if (!cancelled && snap.exists()) {
+          setShowRestorePrompt(true);
+        }
+      } catch {
+        // Ignore offline/rule errors silently
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [uid, historyKey, isDemoMode, restorePromptDismissed]);
 
   const handleSendMedia = async (media: PreparedWebMedia, replyTo?: ReplyReference) => {
     if (!uid) return;
@@ -2002,15 +2032,14 @@ export const App: React.FC = () => {
   if (!uid) {
     return (
       <LoginScreen
-        onLogin={handleLogin}
+        onLinked={handleQrLinked}
         onStartDemoPreview={import.meta.env.DEV ? startDemoPreview : undefined}
         error={loginError}
-        loading={loginLoading}
       />
     );
   }
 
-  if (isLocked && security.pinEnabled) {
+  if (false && isLocked && security.pinEnabled) {
     return (
       <LockScreen
         lockEpoch={lockEpoch}
@@ -2229,34 +2258,141 @@ export const App: React.FC = () => {
   }
 
   return (
-    <ChatView
-      myUid={uid}
-      myProfile={myProfile}
-      partnerName={partnerPresence.displayName || partnerNameFor(uid)}
-      partnerPresence={partnerPresence}
-      isOnline={isOnline}
-      isDemoMode={isDemoMode}
-      isInitialLoading={!messagesLoaded && !isDemoMode}
-      canLockNow={security.pinEnabled}
-      messages={messages}
-      onOpenSettings={() => {
-        setStatusMessage(null);
-        setSettingsOpen(true);
-      }}
-      onLockNow={() => {
-        setIsLocked(true);
-        setLockEpoch((e) => e + 1);
-      }}
-      onDraftChange={isDemoMode ? () => undefined : handleDraftChange}
-      onSendText={handleSendText}
-      onSendMedia={handleSendMedia}
-      onDeleteMessage={handleDeleteMessage}
-      onRetryMessage={(id) => retryPendingMessage(id, true)}
-      sendError={sendError}
-      quotaWarning={(() => {
-        const q = getQuotaSnapshot();
-        return q.isWarning ? `Firestore free quota ≥70%: ${q.summaryLine}` : null;
-      })()}
-    />
+    <>
+      <ChatView
+        myUid={uid}
+        myProfile={myProfile}
+        partnerName={partnerPresence.displayName || partnerNameFor(uid)}
+        partnerPresence={partnerPresence}
+        isOnline={isOnline}
+        isDemoMode={isDemoMode}
+        isInitialLoading={!messagesLoaded && !isDemoMode}
+        canLockNow={false}
+        messages={messages}
+        onOpenSettings={() => {
+          setStatusMessage(null);
+          setSettingsOpen(true);
+        }}
+        onLockNow={() => {
+          setIsLocked(true);
+          setLockEpoch((e) => e + 1);
+        }}
+        onDraftChange={isDemoMode ? () => undefined : handleDraftChange}
+        onSendText={handleSendText}
+        onSendMedia={handleSendMedia}
+        onDeleteMessage={handleDeleteMessage}
+        onRetryMessage={(id) => retryPendingMessage(id, true)}
+        sendError={sendError}
+        quotaWarning={(() => {
+          const q = getQuotaSnapshot();
+          return q.isWarning ? `Firestore free quota ≥70%: ${q.summaryLine}` : null;
+        })()}
+      />
+
+      {showRestorePrompt && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.72)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 999,
+            padding: '16px',
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: '380px',
+              background: '#16161d',
+              border: '1px solid rgba(255,255,255,0.1)',
+              borderRadius: '20px',
+              padding: '22px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.65)',
+            }}
+          >
+            <div style={{ fontSize: '18px', fontWeight: 700, color: '#fff' }}>
+              Restore your chats
+            </div>
+            <div style={{ fontSize: '13px', lineHeight: '19px', color: 'rgba(255,255,255,0.68)' }}>
+              Enter your Sync Passphrase to automatically restore your encrypted chats (R2 archive + recent cloud history) and keep future messages synced automatically.
+            </div>
+            <input
+              type="password"
+              className="field-input"
+              placeholder="Sync Passphrase (min 6)"
+              value={restorePromptInput}
+              disabled={restorePromptBusy}
+              onChange={(e) => {
+                setRestorePromptInput(e.target.value);
+                setRestorePromptError(null);
+              }}
+              style={{ height: '42px', width: '100%' }}
+            />
+            {restorePromptProgress && (
+              <div style={{ fontSize: '12px', color: '#8f9dff' }}>{restorePromptProgress}</div>
+            )}
+            {restorePromptError && (
+              <div style={{ fontSize: '12px', color: '#ff6b7a' }}>{restorePromptError}</div>
+            )}
+            <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={restorePromptBusy}
+                style={{ flex: 1, height: '40px' }}
+                onClick={() => {
+                  setRestorePromptDismissed(true);
+                  setShowRestorePrompt(false);
+                }}
+              >
+                Not now
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={restorePromptBusy || restorePromptInput.length < 6}
+                style={{ flex: 1, height: '40px' }}
+                onClick={async () => {
+                  setRestorePromptBusy(true);
+                  setRestorePromptError(null);
+                  setRestorePromptProgress('Verifying passphrase…');
+                  try {
+                    const derived = await enableHistorySyncWithPassphrase(restorePromptInput);
+                    if (isR2Configured()) {
+                      const count = await restoreMessagesFromR2Archive(
+                        (label) => setRestorePromptProgress(label),
+                        derived,
+                        true
+                      );
+                      if (count > 0) {
+                        showStatus(`Restored ${count.toLocaleString()} message(s) — auto-sync active!`);
+                      }
+                    }
+                    setRestorePromptInput('');
+                    setShowRestorePrompt(false);
+                  } catch (err) {
+                    setRestorePromptError(
+                      err instanceof Error ? err.message : 'Restore failed.'
+                    );
+                  } finally {
+                    setRestorePromptBusy(false);
+                    setRestorePromptProgress(null);
+                  }
+                }}
+              >
+                {restorePromptBusy ? 'Restoring…' : 'Restore'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 };

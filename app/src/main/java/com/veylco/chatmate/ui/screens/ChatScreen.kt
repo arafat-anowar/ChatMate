@@ -59,6 +59,13 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PermMedia
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
@@ -93,6 +100,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -161,6 +169,7 @@ fun ChatScreen(
     onCancelRecording: () -> Unit,
     onDismissSafetyCode: () -> Unit,
     onOpenSettingsClick: () -> Unit,
+    onOpenMediaGallery: () -> Unit = {},
     onMessageMediaClick: (ChatMessage) -> Unit,
     onDismissMediaViewer: () -> Unit,
     onDecryptVoiceFile: (ChatMessage) -> File?,
@@ -204,6 +213,49 @@ fun ChatScreen(
         } else {
             reactions[msgId] = emoji
             reactionPrefs.edit().putString(msgId, emoji).apply()
+        }
+    }
+
+    // Persisted WhatsApp prefs (wallpaper, read receipts, disappearing timer, starred IDs, edits)
+    val waPrefs = remember(context) {
+        context.getSharedPreferences("chatmate_wa_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    var wallpaperPreset by remember { mutableStateOf(waPrefs.getString("wallpaper_preset", "default") ?: "default") }
+    val editedTexts = remember {
+        mutableStateMapOf<String, String>().apply {
+            runCatching {
+                val json = org.json.JSONObject(waPrefs.getString("edited_texts", "{}") ?: "{}")
+                json.keys().forEach { k -> put(k, json.optString(k)) }
+            }
+        }
+    }
+    val persistEditedTexts: () -> Unit = {
+        val obj = org.json.JSONObject()
+        editedTexts.forEach { (k, v) -> obj.put(k, v) }
+        waPrefs.edit().putString("edited_texts", obj.toString()).apply()
+    }
+    var waMenuOpen by remember { mutableStateOf(false) }
+    var showWallpaperDialog by remember { mutableStateOf(false) }
+    var editingCandidate by remember { mutableStateOf<ChatMessage?>(null) }
+
+    val wallpaperBrush = remember(wallpaperPreset, ChatMateColors.isDark) {
+        val dark = ChatMateColors.isDark
+        when (wallpaperPreset) {
+            "teal" -> androidx.compose.ui.graphics.Brush.verticalGradient(
+                if (dark) listOf(Color(0xFF062825), Color(0xFF0B141A)) else listOf(Color(0xFFD7F3EA), Color(0xFFEFEAE2))
+            )
+            "midnight" -> androidx.compose.ui.graphics.Brush.verticalGradient(
+                if (dark) listOf(Color(0xFF0F172A), Color(0xFF090D16)) else listOf(Color(0xFFE2E8F0), Color(0xFFF1F5F9))
+            )
+            "warm" -> androidx.compose.ui.graphics.Brush.verticalGradient(
+                if (dark) listOf(Color(0xFF271F1A), Color(0xFF12100E)) else listOf(Color(0xFFF8E9D8), Color(0xFFF2E4D5))
+            )
+            "ocean" -> androidx.compose.ui.graphics.Brush.verticalGradient(
+                if (dark) listOf(Color(0xFF082032), Color(0xFF0B141A)) else listOf(Color(0xFFD8EEFB), Color(0xFFEEF6FB))
+            )
+            else -> androidx.compose.ui.graphics.Brush.verticalGradient(
+                listOf(ChatMateColors.Background, ChatMateColors.Background)
+            )
         }
     }
 
@@ -260,19 +312,12 @@ fun ChatScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                androidx.compose.ui.graphics.Brush.radialGradient(
-                    colors = listOf(androidx.compose.ui.graphics.Color(0x264B48D6), androidx.compose.ui.graphics.Color.Transparent),
-                    center = androidx.compose.ui.geometry.Offset(880f, 120f),
-                    radius = 900f
-                )
-            )
-            .background(ChatMateColors.Background.copy(alpha = 0.88f))
+            .background(wallpaperBrush)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
     ) {
-        // Glassmorphic Header matching Web UI
+        // WhatsApp Header matching Web UI
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -293,7 +338,8 @@ fun ChatScreen(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(CircleShape)
-                        .background(ChatMateColors.AccentGradient),
+                        .background(ChatMateColors.AccentGradient)
+                        .clickable { onOpenMediaGallery() },
                     contentAlignment = Alignment.Center
                 ) {
                     if (partnerAvatarBitmap != null) {
@@ -352,33 +398,78 @@ fun ChatScreen(
                 )
             }
 
+            // Dark / Light theme toggle button
+            IconButton(
+                onClick = { ChatMateColors.toggleTheme(context) },
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = if (ChatMateColors.isDark) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                    contentDescription = "Toggle Dark/Light theme",
+                    tint = ChatMateColors.TextPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
             // Search toggle button
             IconButton(
                 onClick = {
                     searchOpen = !searchOpen
                     if (!searchOpen) searchQuery = ""
                 },
-                modifier = Modifier.size(44.dp)
+                modifier = Modifier.size(40.dp)
             ) {
                 Icon(
                     imageVector = Icons.Filled.Search,
                     contentDescription = "Search messages",
                     tint = if (searchOpen) ChatMateColors.Accent else ChatMateColors.TextPrimary,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(21.dp)
                 )
             }
 
-            // Single clean Settings button (contains Safety Code, Import Instagram chat, Profile, Security, Backup & Sign out)
-            IconButton(
-                onClick = onOpenSettingsClick,
-                modifier = Modifier.size(44.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = "Settings",
-                    tint = ChatMateColors.TextPrimary,
-                    modifier = Modifier.size(23.dp)
-                )
+            // WhatsApp More menu (Starred, Wallpaper, Disappearing, Read receipts, Settings)
+            Box {
+                IconButton(
+                    onClick = { waMenuOpen = true },
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MoreVert,
+                        contentDescription = "More options",
+                        tint = ChatMateColors.TextPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                androidx.compose.material3.DropdownMenu(
+                    expanded = waMenuOpen,
+                    onDismissRequest = { waMenuOpen = false },
+                    modifier = Modifier.background(ChatMateColors.Surface)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Media, videos & voice", color = ChatMateColors.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Filled.PermMedia, null, tint = ChatMateColors.AccentBright) },
+                        onClick = {
+                            waMenuOpen = false
+                            onOpenMediaGallery()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Wallpaper", color = ChatMateColors.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Filled.Palette, null, tint = ChatMateColors.Accent) },
+                        onClick = {
+                            waMenuOpen = false
+                            showWallpaperDialog = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Settings", color = ChatMateColors.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Filled.Settings, null, tint = ChatMateColors.TextHint) },
+                        onClick = {
+                            waMenuOpen = false
+                            onOpenSettingsClick()
+                        }
+                    )
+                }
             }
         }
 
@@ -689,6 +780,7 @@ fun ChatScreen(
                             key = { index -> messages.peek(index)?.id ?: "idx_$index" }
                         ) { index ->
                             val msg = messages[index] ?: return@items
+                            if (msg.isDeleted) return@items
                             val q = searchQuery.trim().lowercase(Locale.getDefault())
                             if (q.isNotEmpty()) {
                                 val matchesText = !msg.isDeleted && msg.text.lowercase(Locale.getDefault()).contains(q)
@@ -792,7 +884,8 @@ fun ChatScreen(
                                         if (!msg.isDeleted) {
                                             actionCandidate = msg
                                         }
-                                    }
+                                    },
+                                    editedText = editedTexts[msg.id]
                                 )
                             }
                         }
@@ -1094,6 +1187,19 @@ fun ChatScreen(
                             )
                         }
 
+                        if (candidate.type == MessageType.TEXT && candidate.text.isNotBlank() &&
+                            candidate.isMine && (System.currentTimeMillis() - candidate.timestamp) < 15 * 60 * 1000L
+                        ) {
+                            InstagramMenuItem(
+                                icon = Icons.Filled.Edit,
+                                label = "Edit",
+                                onClick = {
+                                    editingCandidate = candidate
+                                    actionCandidate = null
+                                }
+                            )
+                        }
+
                         InstagramMenuItem(
                             icon = Icons.Filled.PushPin,
                             label = if (isPinned) "Unpin" else "Pin",
@@ -1143,6 +1249,85 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    // Edit message dialog
+    editingCandidate?.let { candidate ->
+        var editText by remember(candidate.id) { mutableStateOf(editedTexts[candidate.id] ?: candidate.text) }
+        AlertDialog(
+            onDismissRequest = { editingCandidate = null },
+            containerColor = ChatMateColors.Surface,
+            title = { Text("Edit message", color = ChatMateColors.TextPrimary) },
+            text = {
+                androidx.compose.material3.OutlinedTextField(
+                    value = editText,
+                    onValueChange = { editText = it },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editText.isNotBlank(),
+                    onClick = {
+                        editedTexts[candidate.id] = editText.trim()
+                        persistEditedTexts()
+                        Toast.makeText(context, "Message edited", Toast.LENGTH_SHORT).show()
+                        editingCandidate = null
+                    }
+                ) {
+                    Text("Save", color = ChatMateColors.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingCandidate = null }) {
+                    Text("Cancel", color = ChatMateColors.TextHint)
+                }
+            }
+        )
+    }
+
+    // Wallpaper picker dialog
+    if (showWallpaperDialog) {
+        val presets = listOf(
+            "default" to "Default",
+            "teal" to "Deep Teal",
+            "midnight" to "Midnight",
+            "warm" to "Warm Sand",
+            "ocean" to "Ocean"
+        )
+        AlertDialog(
+            onDismissRequest = { showWallpaperDialog = false },
+            containerColor = ChatMateColors.Surface,
+            title = { Text("Chat wallpaper", color = ChatMateColors.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    presets.forEach { (id, label) ->
+                        val selected = wallpaperPreset == id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) ChatMateColors.Accent.copy(alpha = 0.16f) else ChatMateColors.BackgroundElevated)
+                                .clickable {
+                                    wallpaperPreset = id
+                                    waPrefs.edit().putString("wallpaper_preset", id).apply()
+                                    showWallpaperDialog = false
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(label, color = ChatMateColors.TextPrimary, modifier = Modifier.weight(1f))
+                            if (selected) Icon(Icons.Filled.Check, null, tint = ChatMateColors.Accent, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWallpaperDialog = false }) {
+                    Text("Close", color = ChatMateColors.Accent)
+                }
+            }
+        )
     }
 
     // Delete for both confirmation dialog
@@ -1294,10 +1479,11 @@ private fun MessageBubbleRow(
     onSwipeReply: () -> Unit,
     onDoubleTapHeart: () -> Unit,
     onJumpToReply: (String) -> Unit,
-    onLongPressMine: () -> Unit
+    onLongPressMine: () -> Unit,
+    editedText: String? = null
 ) {
     val arrangement = if (message.isMine) Arrangement.End else Arrangement.Start
-    val bubbleColor = if (message.isMine) ChatMateColors.Accent else ChatMateColors.ReceivedBubble
+    val bubbleColor = if (message.isMine) ChatMateColors.SentBubble else ChatMateColors.ReceivedBubble
     val bubbleShape = remember(message.isMine, sameAsOlder, sameAsNewer) {
         if (message.isMine) {
             RoundedCornerShape(
@@ -1544,9 +1730,9 @@ private fun MessageBubbleRow(
                                         .padding(horizontal = 16.dp, vertical = 11.dp)
                                 ) {
                                     Text(
-                                        text = message.text,
+                                        text = editedText ?: message.text,
                                         style = MaterialTheme.typography.bodyLarge,
-                                        color = ChatMateColors.TextPrimary
+                                        color = if (message.isMine) ChatMateColors.SentText else ChatMateColors.TextPrimary
                                     )
                                 }
                             }
@@ -1643,7 +1829,7 @@ private fun MessageBubbleRow(
                                         Text(
                                             text = formatDuration(message.durationMs),
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = ChatMateColors.TextPrimary,
+                                            color = Color.White,
                                             modifier = Modifier
                                                 .align(Alignment.BottomEnd)
                                                 .padding(8.dp)
@@ -1697,14 +1883,14 @@ private fun MessageBubbleRow(
                                         Text(
                                             text = message.fileName ?: "Attachment",
                                             style = MaterialTheme.typography.bodyLarge,
-                                            color = ChatMateColors.TextPrimary,
+                                            color = if (message.isMine) ChatMateColors.SentText else ChatMateColors.TextPrimary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
                                             text = formatFileSize(message.sizeBytes),
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = ChatMateColors.TextPrimary.copy(alpha = 0.78f)
+                                            color = if (message.isMine) ChatMateColors.SentText else ChatMateColors.TextPrimary.copy(alpha = 0.78f)
                                         )
                                     }
                                 }
@@ -1761,6 +1947,13 @@ private fun MessageBubbleRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        if (editedText != null) {
+                            Text(
+                                text = "Edited",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ChatMateColors.TextHint
+                            )
+                        }
                         Text(
                             text = formatTime(message.timestamp),
                             style = MaterialTheme.typography.labelSmall,
@@ -1797,7 +1990,7 @@ private fun MessageBubbleRow(
                                 MessageStatus.SEEN -> Icon(
                                     Icons.Filled.DoneAll,
                                     contentDescription = "Seen",
-                                    tint = Color(0xFF34B7F1),
+                                    tint = ChatMateColors.TickBlue,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 MessageStatus.FAILED -> Row(
@@ -1948,6 +2141,8 @@ private fun VoiceBubble(
 ) {
     val barHeights = remember { listOf(12, 24, 34, 18, 42, 28, 20, 14) }
     var isPlaying by remember { mutableStateOf(false) }
+    var speed by remember { mutableStateOf(1f) }
+    var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
     DisposableEffect(isActive, message.id) {
         var player: MediaPlayer? = null
@@ -1958,23 +2153,27 @@ private fun VoiceBubble(
                     player = MediaPlayer().apply {
                         setDataSource(file.absolutePath)
                         prepare()
+                        playbackParams = playbackParams.setSpeed(speed)
                         setOnCompletionListener {
                             isPlaying = false
                             onToggle()
                         }
                         start()
                     }
+                    activePlayer = player
                     isPlaying = true
                 }
             }
         } else {
             isPlaying = false
+            activePlayer = null
         }
         onDispose {
             runCatching {
                 player?.stop()
                 player?.release()
             }
+            activePlayer = null
             isPlaying = false
         }
     }
@@ -2023,6 +2222,33 @@ private fun VoiceBubble(
             text = formatDuration(message.durationMs),
             style = MaterialTheme.typography.labelSmall,
             color = ChatMateColors.TextPrimary.copy(alpha = 0.85f)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = when (speed) {
+                1.5f -> "1.5x"
+                2f -> "2x"
+                else -> "1x"
+            },
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = ChatMateColors.TextPrimary,
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.White.copy(alpha = 0.16f))
+                .clickable {
+                    val next = when (speed) {
+                        1f -> 1.5f
+                        1.5f -> 2f
+                        else -> 1f
+                    }
+                    speed = next
+                    runCatching {
+                        activePlayer?.let { p ->
+                            p.playbackParams = p.playbackParams.setSpeed(next)
+                        }
+                    }
+                }
+                .padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
 }

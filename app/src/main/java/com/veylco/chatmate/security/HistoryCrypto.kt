@@ -29,6 +29,9 @@ class HistoryCrypto(
 
     fun hasKey(): Boolean = getKeyBytes() != null
 
+    /** Exports the derived AES-256 sync key in Base64 solely for ECDH-encrypted QR device linking. */
+    fun exportKeyBase64(): String? = getKeyBytes()?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+
     fun savePassphrase(passphrase: String, uidA: String, uidB: String): ByteArray {
         require(passphrase.length >= 6) { "Sync passphrase must be at least 6 characters." }
         val sorted = listOf(uidA.trim(), uidB.trim()).sorted().joinToString(":")

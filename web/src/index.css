@@ -1,4 +1,5 @@
-:root {
+:root,
+:root[data-theme='dark'] {
   --bg: #000000;
   --bg-elevated: #0a0a0d;
   --surface: #121216;
@@ -6,6 +7,9 @@
   --surface-glass: rgba(12, 12, 16, 0.78);
   --received: #222228;
   --received-hover: #2a2a32;
+  --sent: linear-gradient(135deg, #4b48d6 0%, #665ee9 100%);
+  --sent-text: #f5f5f7;
+  --tick-blue: #34b7f1;
   --border: #2c2c35;
   --border-subtle: rgba(255, 255, 255, 0.08);
   --accent: #524fe2;
@@ -19,10 +23,42 @@
   --danger: #ff5c5c;
   --danger-bg: rgba(255, 92, 92, 0.14);
   --online: #3ddc84;
+  --doodle-opacity: 0.032;
   --radius-sm: 10px;
   --radius-md: 16px;
   --radius-lg: 22px;
   --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+:root[data-theme='light'] {
+  --bg: #f6f6fb;
+  --bg-elevated: #efeff8;
+  --surface: #ffffff;
+  --surface-hover: #f2f2fa;
+  --surface-glass: rgba(255, 255, 255, 0.86);
+  --received: #ececf5;
+  --received-hover: #e2e2f0;
+  --sent: linear-gradient(135deg, #4b48d6 0%, #665ee9 100%);
+  --sent-text: #ffffff;
+  --tick-blue: #34b7f1;
+  --border: #d9d9ea;
+  --border-subtle: rgba(18, 18, 28, 0.08);
+  --accent: #524fe2;
+  --accent-deep: #433fd1;
+  --accent-bright: #665ee9;
+  --accent-glow: rgba(82, 79, 226, 0.14);
+  --accent-gradient: linear-gradient(135deg, #4b48d6 0%, #665ee9 100%);
+  --text: #12121c;
+  --text-secondary: #3c3c4f;
+  --hint: #6b6b80;
+  --danger: #e03e52;
+  --danger-bg: rgba(224, 62, 82, 0.12);
+  --online: #16a34a;
+  --doodle-opacity: 0.04;
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --shadow-lg: 0 18px 48px rgba(32, 30, 80, 0.16);
 }
 
 * {
@@ -639,9 +675,158 @@ button:disabled {
   gap: 10px;
   margin-bottom: 8px;
   padding: 8px 10px 8px 12px;
-  border-radius: 16px;
-  background: rgba(18, 18, 24, 0.96);
+  border-radius: 14px;
+  background: var(--surface);
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent-bright);
+  border-left: 4px solid var(--accent);
   animation: popIn 0.14s ease;
+}
+
+/* WhatsApp Doodle Wallpaper Overlay */
+.wa-doodle-layer {
+  position: relative;
+}
+.wa-doodle-layer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: var(--doodle-opacity);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%238696a0' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 24c0-5 4-9 9-9s9 4 9 9-4 8-9 12c-5-4-9-7-9-12z'/%3E%3Ccircle cx='86' cy='24' r='9'/%3E%3Cpath d='M82 22h1M90 22h1M82 27c2 2 6 2 8 0'/%3E%3Crect x='18' y='74' width='24' height='18' rx='4'/%3E%3Cpath d='M22 74l3-4h10l3 4'/%3E%3Ccircle cx='30' cy='83' r='4'/%3E%3Cpath d='M78 76l18 8-18 8 4-8z'/%3E%3Cpath d='M56 50l3 6 6 1-4 4 1 6-6-3-6 3 1-6-4-4 6-1z'/%3E%3C/g%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 132px 132px;
+  z-index: 0;
+}
+.wa-doodle-layer > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Clean rounded bubbles matching the original ChatMate UI */
+.wa-bubble {
+  position: relative;
+  border-radius: 20px;
+}
+.wa-bubble.mine {
+  background: var(--accent-gradient);
+  color: var(--sent-text);
+  box-shadow: 0 4px 16px rgba(75, 72, 214, 0.24);
+}
+.wa-bubble.theirs {
+  background: var(--received);
+  color: var(--text);
+  box-shadow: none;
+}
+.wa-bubble.tail-out {
+  border-bottom-right-radius: 6px;
+}
+.wa-bubble.tail-in {
+  border-bottom-left-radius: 6px;
+}
+
+/* WhatsApp Modals, Menus & List Rows */
+.wa-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 80;
+  animation: fadeIn 0.14s ease;
+}
+.wa-modal-card {
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  overflow: hidden;
+  box-shadow: var(--shadow-lg);
+  color: var(--text);
+  animation: popIn 0.16s ease;
+}
+.wa-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.wa-list-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text);
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.wa-list-row:hover {
+  background: var(--surface-hover);
+}
+.wa-empty-hint {
+  text-align: center;
+  font-size: 13px;
+  color: var(--hint);
+  padding: 28px 14px;
+}
+.wa-menu-dropdown {
+  position: absolute;
+  top: 56px;
+  right: 12px;
+  min-width: 224px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: var(--shadow-lg);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: popIn 0.14s ease;
+}
+.wa-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+  text-align: left;
+}
+.wa-menu-item:hover {
+  background: var(--surface-hover);
+}
+.wa-pin-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  z-index: 9;
+}
+.wa-send-btn {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: var(--accent-gradient);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 4px 16px rgba(75, 72, 214, 0.38);
 }

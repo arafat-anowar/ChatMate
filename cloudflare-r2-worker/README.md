@@ -20,6 +20,7 @@ Deploy this zero-dependency Worker in front of your private Cloudflare R2 bucket
      - `ALLOWED_UID_A` = UID of user A
      - `ALLOWED_UID_B` = UID of user B
      - `ALLOWED_ORIGIN` = `https://arafat-anowar.github.io`
+     - *(Optional — for WhatsApp-style QR linked-device login on Web):* add **encrypted Secret** `FIREBASE_SERVICE_ACCOUNT_JSON` with the contents of your Firebase Admin service account JSON. Never commit or put this JSON inside Android/Web code.
 4. **Connect to Android & Web:**
    - Copy your Worker URL (e.g. `https://chatmate-r2-worker.<subdomain>.workers.dev`).
    - **Android (`local.properties`):** add `R2_WORKER_URL=https://chatmate-r2-worker.<subdomain>.workers.dev`

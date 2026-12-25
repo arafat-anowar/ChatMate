@@ -12,14 +12,25 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import com.veylco.chatmate.ui.theme.ChatMateColors
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -30,8 +41,10 @@ import com.veylco.chatmate.security.BiometricAuthHelper
 import com.veylco.chatmate.service.NotificationHelper
 import com.veylco.chatmate.ui.MainViewModel
 import com.veylco.chatmate.ui.screens.ChatScreen
+import com.veylco.chatmate.ui.screens.LinkedDevicesScreen
 import com.veylco.chatmate.ui.screens.LockScreen
 import com.veylco.chatmate.ui.screens.LoginScreen
+import com.veylco.chatmate.ui.screens.MediaGalleryScreen
 import com.veylco.chatmate.ui.screens.ProfilePhotoCropDialog
 import com.veylco.chatmate.ui.screens.SettingsScreen
 import com.veylco.chatmate.ui.theme.ChatMateTheme
@@ -54,6 +67,7 @@ class MainActivity : FragmentActivity() {
     private var pendingBackupPassphrase: String? = null
     private var pendingBackupIncludeMedia: Boolean = true
     private var pendingRestorePassphrase: String? = null
+    private var pendingQrLinkPayload by mutableStateOf<String?>(null)
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -73,6 +87,28 @@ class MainActivity : FragmentActivity() {
             if (granted) viewModel.startVoiceRecording()
             else viewModel.showError("Microphone permission is required for voice messages.")
         }
+
+    private val qrScanLauncher =
+        registerForActivityResult(ScanContract()) { result ->
+            app.lockManager.clearExternalFlowFlag()
+            val contents = result.contents?.trim()?.takeIf { it.isNotBlank() } ?: return@registerForActivityResult
+            if (!contents.startsWith("chatmate-link://")) {
+                viewModel.showError("Not a valid ChatMate Web QR code.")
+                return@registerForActivityResult
+            }
+            pendingQrLinkPayload = contents
+        }
+
+    private fun launchQrScanner() {
+        app.lockManager.markLaunchingExternalFlow()
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan the QR code shown on ChatMate Web")
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+        }
+        qrScanLauncher.launch(options)
+    }
 
     private val takePictureLauncher =
         registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
@@ -142,6 +178,7 @@ class MainActivity : FragmentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE
         )
         enableEdgeToEdge()
+        ChatMateColors.loadTheme(this)
 
         if (intent?.getBooleanExtra(NotificationHelper.EXTRA_REQUIRE_LOCK, false) == true) {
             app.lockManager.lockIfEnabled()
@@ -155,11 +192,17 @@ class MainActivity : FragmentActivity() {
                 val isLocked by viewModel.isLocked.collectAsState()
                 val lockEpoch by viewModel.lockEpoch.collectAsState()
                 val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
+                val isGalleryOpen by viewModel.isGalleryOpen.collectAsState()
+                val isLinkedDevicesOpen by viewModel.isLinkedDevicesOpen.collectAsState()
+                val galleryMedia by viewModel.galleryMedia.collectAsState()
+                val galleryLinkMessages by viewModel.galleryLinkMessages.collectAsState()
+                val isGalleryLoading by viewModel.isGalleryLoading.collectAsState()
                 val securitySettings by viewModel.securitySettings.collectAsState()
                 val settingsState by viewModel.settingsState.collectAsState()
                 val syncDiagnostics by viewModel.syncDiagnostics.collectAsState()
                 val checkingDiagnostics by viewModel.checkingDiagnostics.collectAsState()
                 val historySyncEnabled by viewModel.historySyncEnabled.collectAsState()
+                val restorePrompt by viewModel.restorePromptState.collectAsState()
                 val myProfile by viewModel.myProfile.collectAsState()
                 val loginState by viewModel.loginState.collectAsState()
                 val chatState by viewModel.chatState.collectAsState()
@@ -191,6 +234,17 @@ class MainActivity : FragmentActivity() {
                         )
                     }
 
+                    isLinkedDevicesOpen -> {
+                        LinkedDevicesScreen(
+                            statusMessage = settingsState.statusMessage,
+                            statusIsError = settingsState.isError,
+                            isBusy = settingsState.isBusy,
+                            onBack = viewModel::closeLinkedDevices,
+                            onScanQrClick = ::launchQrScanner,
+                            onCleanOldDevices = viewModel::cleanOldWebDevices
+                        )
+                    }
+
                     isSettingsOpen -> {
                         SettingsScreen(
                             myProfile = myProfile,
@@ -206,6 +260,7 @@ class MainActivity : FragmentActivity() {
                             onUploadLocalHistory = viewModel::uploadLocalHistoryToCloud,
                             onArchiveToR2 = viewModel::archiveHistoryToR2,
                             onRestoreFromR2 = viewModel::restoreHistoryFromR2,
+                            onLinkDeviceQr = viewModel::openLinkedDevices,
                             onBack = viewModel::closeSettings,
                             onPickProfilePhoto = ::onProfilePhotoRequested,
                             onRemoveProfilePhoto = viewModel::removeProfilePhoto,
@@ -243,6 +298,21 @@ class MainActivity : FragmentActivity() {
                         }
                     }
 
+                    isGalleryOpen -> {
+                        MediaGalleryScreen(
+                            partnerName = partnerPresence.displayName ?: AppConfig.partnerNameFor(uid.orEmpty()),
+                            mediaMessages = galleryMedia,
+                            linkSourceMessages = galleryLinkMessages,
+                            isLoading = isGalleryLoading,
+                            onBack = viewModel::closeMediaGallery,
+                            onOpenMedia = { msg ->
+                                viewModel.closeMediaGallery()
+                                viewModel.openMediaViewer(msg)
+                            },
+                            onDecryptVoiceFile = viewModel::decryptVoiceFile
+                        )
+                    }
+
                     else -> {
                         ChatScreen(
                             partnerName = partnerPresence.displayName ?: AppConfig.partnerNameFor(uid.orEmpty()),
@@ -260,6 +330,7 @@ class MainActivity : FragmentActivity() {
                             onCancelRecording = viewModel::cancelVoiceRecording,
                             onDismissSafetyCode = viewModel::dismissSafetyCode,
                             onOpenSettingsClick = viewModel::openSettings,
+                            onOpenMediaGallery = viewModel::openMediaGallery,
                             onMessageMediaClick = viewModel::openMediaViewer,
                             onDismissMediaViewer = viewModel::closeMediaViewer,
                             onDecryptVoiceFile = viewModel::decryptVoiceFile,
@@ -276,9 +347,107 @@ class MainActivity : FragmentActivity() {
                             onChatVisible = {
                                 viewModel.checkPendingImport()
                                 viewModel.markSeenNow()
+                                viewModel.checkAutoRestorePrompt()
                             }
                         )
                     }
+                }
+
+                // Auto-Restore Cloud History Dialog (appears once on a new device if cloud history exists)
+                if (restorePrompt.visible && !uid.isNullOrBlank() && !isLocked && !isSettingsOpen) {
+                    var passInput by remember { mutableStateOf("") }
+                    AlertDialog(
+                        onDismissRequest = {
+                            if (!restorePrompt.isBusy) viewModel.dismissAutoRestorePrompt()
+                        },
+                        containerColor = ChatMateColors.Surface,
+                        title = {
+                            Text("Restore your chats", color = ChatMateColors.TextPrimary)
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "Enter your Sync Passphrase to automatically restore your encrypted chats (R2 archive + recent cloud history) and keep future messages synced.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChatMateColors.TextSecondary
+                                )
+                                OutlinedTextField(
+                                    value = passInput,
+                                    onValueChange = { passInput = it },
+                                    singleLine = true,
+                                    enabled = !restorePrompt.isBusy,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    placeholder = { Text("Sync Passphrase (min 6)") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                restorePrompt.progress?.let { prog ->
+                                    Text(
+                                        prog,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ChatMateColors.Accent
+                                    )
+                                }
+                                restorePrompt.error?.let { err ->
+                                    Text(
+                                        err,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFFF6B7A)
+                                    )
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                enabled = !restorePrompt.isBusy && passInput.length >= 6,
+                                onClick = { viewModel.confirmAutoRestorePrompt(passInput) }
+                            ) {
+                                Text(
+                                    if (restorePrompt.isBusy) "Restoring…" else "Restore",
+                                    color = ChatMateColors.Accent
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                enabled = !restorePrompt.isBusy,
+                                onClick = viewModel::dismissAutoRestorePrompt
+                            ) {
+                                Text("Not now", color = ChatMateColors.TextHint)
+                            }
+                        }
+                    )
+                }
+
+                // Confirmation dialog before linking a scanned browser QR (prevents accidental/malicious QR hijack)
+                pendingQrLinkPayload?.let { payload ->
+                    AlertDialog(
+                        onDismissRequest = { pendingQrLinkPayload = null },
+                        containerColor = ChatMateColors.Surface,
+                        title = {
+                            Text("Link this browser?", color = ChatMateColors.TextPrimary)
+                        },
+                        text = {
+                            Text(
+                                "Only approve if you just scanned the QR code on your own ChatMate Web browser. This grants access to your chats.",
+                                color = ChatMateColors.TextSecondary
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    pendingQrLinkPayload = null
+                                    viewModel.approveQrLink(payload)
+                                }
+                            ) {
+                                Text("Link device", color = ChatMateColors.Accent)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { pendingQrLinkPayload = null }) {
+                                Text("Cancel", color = ChatMateColors.TextHint)
+                            }
+                        }
+                    )
                 }
 
                 // Remote App Update Dialog (driven by Firestore appConfig/update)

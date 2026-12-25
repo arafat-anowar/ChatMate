@@ -58,6 +58,12 @@ interface MessageDao {
     )
     suspend fun markDeleted(id: String, emptyPayload: ByteArray)
 
+    @Query("SELECT * FROM messages WHERE is_deleted = 0 AND type IN ('PHOTO', 'VIDEO', 'VOICE', 'FILE') ORDER BY timestamp DESC")
+    suspend fun getMediaMessagesNewestFirst(): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE is_deleted = 0 AND type = 'TEXT' ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentTextMessages(limit: Int = 500): List<MessageEntity>
+
     @Query("SELECT COUNT(*) FROM messages")
     suspend fun count(): Int
 }

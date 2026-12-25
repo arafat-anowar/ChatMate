@@ -11,8 +11,13 @@ import {
   Image as ImageIcon,
   Lock,
   Mic,
+  Moon,
+  MoreVertical,
+  Palette,
   Paperclip,
   Pause,
+  Pencil,
+  Pin,
   Play,
   Reply,
   Search,
@@ -21,6 +26,7 @@ import {
   Shield,
   ShieldCheck,
   Smile,
+  Sun,
   Trash2,
   UploadCloud,
   WifiOff,
@@ -28,6 +34,18 @@ import {
 } from 'lucide-react';
 import { MyProfile, PartnerPresence, ReplyReference, StoredMessage } from '../types';
 import { appConfig } from '../config';
+import {
+  WA_WALLPAPER_PRESETS,
+  WaPrefs,
+  applyWaTheme,
+  loadWaPrefs,
+  saveWaPrefs,
+} from '../lib/waPrefs';
+import {
+  EmojiPickerPopup,
+  MediaGalleryModal,
+  WallpaperPickerModal,
+} from './WhatsAppPanels';
 import {
   MAX_VOICE_DURATION_SEC,
   PreparedWebMedia,
@@ -60,12 +78,6 @@ interface ChatViewProps {
   quotaWarning?: string | null;
 }
 
-const QUICK_EMOJIS = [
-  '❤️', '😍', '😘', '😊', '🥰', '😂', '🥺', '✨',
-  '🔥', '👍', '🙏', '😭', '😅', '🤝', '🎉', '🤍',
-  '💜', '🫶', '🙈', '😴', '☕', '🌙', '💫', '🌹',
-];
-
 const WAVEFORM_HEIGHTS = [10, 18, 24, 14, 28, 20, 12, 22, 26, 16, 14, 20, 24, 12, 18, 10];
 
 function formatTime(ts: number): string {
@@ -95,6 +107,7 @@ const VoiceMessageBubble: React.FC<{
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const [currentMs, setCurrentMs] = useState(0);
+  const [speed, setSpeed] = useState<1 | 1.5 | 2>(1);
 
   useEffect(() => {
     return () => {
@@ -102,10 +115,17 @@ const VoiceMessageBubble: React.FC<{
     };
   }, []);
 
+  const cycleSpeed = () => {
+    const next: 1 | 1.5 | 2 = speed === 1 ? 1.5 : speed === 1.5 ? 2 : 1;
+    setSpeed(next);
+    if (audioRef.current) audioRef.current.playbackRate = next;
+  };
+
   const togglePlay = () => {
     if (!src) return;
     if (!audioRef.current) {
       const audio = new Audio(src);
+      audio.playbackRate = speed;
       audio.ontimeupdate = () => {
         setCurrentMs(audio.currentTime * 1000);
         if (audio.duration && Number.isFinite(audio.duration)) {
@@ -123,6 +143,7 @@ const VoiceMessageBubble: React.FC<{
       audioRef.current.pause();
       setPlaying(false);
     } else {
+      audioRef.current.playbackRate = speed;
       audioRef.current.play().then(() => setPlaying(true)).catch(() => undefined);
     }
   };
@@ -132,10 +153,10 @@ const VoiceMessageBubble: React.FC<{
       style={{
         display: 'flex',
         alignItems: 'center',
-        gap: '10px',
-        padding: '10px 14px',
-        minWidth: '220px',
-        maxWidth: '290px',
+        gap: '9px',
+        padding: '9px 12px',
+        minWidth: '236px',
+        maxWidth: '300px',
       }}
     >
       <button
@@ -147,7 +168,7 @@ const VoiceMessageBubble: React.FC<{
           width: '34px',
           height: '34px',
           borderRadius: '50%',
-          background: isMine ? 'rgba(255,255,255,0.22)' : 'rgba(82,79,226,0.28)',
+          background: 'var(--accent)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -167,19 +188,36 @@ const VoiceMessageBubble: React.FC<{
               style={{
                 height: `${h}px`,
                 background: active
-                  ? '#FFFFFF'
+                  ? 'var(--accent-bright)'
                   : isMine
-                    ? 'rgba(255,255,255,0.38)'
-                    : 'rgba(255,255,255,0.28)',
+                    ? 'rgba(255,255,255,0.34)'
+                    : 'rgba(134,150,160,0.45)',
               }}
             />
           );
         })}
       </div>
 
-      <span style={{ fontSize: '11.5px', color: 'rgba(255,255,255,0.82)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>
+      <span style={{ fontSize: '11px', color: 'var(--hint)', fontVariantNumeric: 'tabular-nums', flexShrink: 0 }}>
         {playing ? formatDuration(currentMs) : formatDuration(durationMs)}
       </span>
+
+      <button
+        type="button"
+        onClick={cycleSpeed}
+        title="Playback speed"
+        style={{
+          fontSize: '10.5px',
+          fontWeight: 700,
+          color: 'var(--text)',
+          background: 'rgba(134,150,160,0.2)',
+          borderRadius: '999px',
+          padding: '2px 7px',
+          flexShrink: 0,
+        }}
+      >
+        {speed}x
+      </button>
     </div>
   );
 };
@@ -217,6 +255,38 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [replyingTo, setReplyingTo] = useState<ReplyReference | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
 
+  // WhatsApp UI & Power Feature state
+  const [waPrefs, setWaPrefs] = useState<WaPrefs>(() => loadWaPrefs());
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [mediaGalleryOpen, setMediaGalleryOpen] = useState(false);
+  const [wallpaperOpen, setWallpaperOpen] = useState(false);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+
+  useEffect(() => {
+    applyWaTheme(waPrefs.theme);
+    saveWaPrefs(waPrefs);
+  }, [waPrefs]);
+
+  const updateWaPrefs = (patch: Partial<WaPrefs>) => {
+    setWaPrefs((prev) => ({ ...prev, ...patch }));
+  };
+
+  const togglePin = (id: string) => {
+    setWaPrefs((prev) => {
+      const next = prev.pinnedId === id ? null : id;
+      showToast(next ? 'Message pinned' : 'Message unpinned');
+      return { ...prev, pinnedId: next };
+    });
+  };
+
+  const startEdit = (msg: StoredMessage) => {
+    const currentText = waPrefs.editedMap[msg.id]?.text ?? msg.text;
+    setEditingMsgId(msg.id);
+    setReplyingTo(null);
+    setDraft(currentText);
+    inputRef.current?.focus();
+  };
+
   // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
   const [recSeconds, setRecSeconds] = useState(0);
@@ -246,19 +316,44 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [sendError?.id]);
 
+  const activeMessages = useMemo(
+    () => messages.filter((m) => !m.isDeleted),
+    [messages]
+  );
+
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return messages;
-    return messages.filter(
-      (m) =>
+    if (!q) return activeMessages;
+    return activeMessages.filter((m) => {
+      const txt = waPrefs.editedMap[m.id]?.text ?? m.text;
+      return (
         !m.isDeleted &&
-        (m.text.toLowerCase().includes(q) || (m.fileName || '').toLowerCase().includes(q))
-    );
-  }, [messages, searchQuery]);
+        (txt.toLowerCase().includes(q) || (m.fileName || '').toLowerCase().includes(q))
+      );
+    });
+  }, [activeMessages, searchQuery, waPrefs.editedMap]);
+
+  const pinnedMsg = useMemo(
+    () => (waPrefs.pinnedId ? messages.find((m) => m.id === waPrefs.pinnedId && !m.isDeleted) || null : null),
+    [messages, waPrefs.pinnedId]
+  );
+
+  const wallpaperStyle = useMemo<React.CSSProperties>(() => {
+    if (waPrefs.wallpaper === 'custom' && waPrefs.customWallpaperUrl) {
+      return {
+        backgroundImage: `url(${waPrefs.customWallpaperUrl})`,
+        backgroundSize: 'cover',
+        backgroundPosition: 'center',
+      };
+    }
+    const preset = WA_WALLPAPER_PRESETS.find((p) => p.id === waPrefs.wallpaper);
+    if (!preset || preset.id === 'doodle' || preset.id === 'solid') return {};
+    return { background: waPrefs.theme === 'dark' ? preset.darkBg : preset.lightBg };
+  }, [waPrefs.wallpaper, waPrefs.customWallpaperUrl, waPrefs.theme]);
 
   const visibleMessages = filteredMessages.slice(Math.max(0, filteredMessages.length - visibleCount));
   const hasOlder = filteredMessages.length > visibleCount;
-  const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+  const lastMsg = activeMessages.length > 0 ? activeMessages[activeMessages.length - 1] : null;
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -444,6 +539,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const handleSend = async () => {
     const text = draft.trim();
     if (!text) return;
+    if (editingMsgId) {
+      const targetId = editingMsgId;
+      setEditingMsgId(null);
+      setDraft('');
+      setEmojiOpen(false);
+      updateWaPrefs({
+        editedMap: {
+          ...waPrefs.editedMap,
+          [targetId]: { text, editedAt: Date.now() },
+        },
+      });
+      showToast('Message edited');
+      inputRef.current?.focus();
+      return;
+    }
     const replySnapshot = replyingTo || undefined;
     setDraft('');
     setReplyingTo(null);
@@ -725,14 +835,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <button
             type="button"
             className="icon-btn"
+            aria-label="Toggle light/dark theme"
+            title={waPrefs.theme === 'dark' ? 'Switch to Light mode' : 'Switch to Dark mode'}
+            onClick={() => updateWaPrefs({ theme: waPrefs.theme === 'dark' ? 'light' : 'dark' })}
+          >
+            {waPrefs.theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
             aria-label="Search messages"
             onClick={() => {
               setSearchOpen((v) => !v);
               setSearchQuery('');
+              setMenuOpen(false);
             }}
             style={{
-              background: searchOpen ? 'rgba(82,79,226,0.22)' : undefined,
-              color: searchOpen ? 'var(--accent-bright)' : undefined,
+              background: searchOpen ? 'var(--accent-glow)' : undefined,
+              color: searchOpen ? 'var(--accent)' : undefined,
             }}
           >
             <Search size={19} />
@@ -744,10 +865,59 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </button>
           )}
 
-          <button type="button" className="icon-btn" aria-label="Settings" onClick={onOpenSettings}>
-            <Settings size={20} />
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="More options"
+            onClick={() => setMenuOpen((v) => !v)}
+          >
+            <MoreVertical size={20} />
           </button>
+
+          {menuOpen && (
+            <div className="wa-menu-dropdown" onClick={() => setMenuOpen(false)}>
+              <button type="button" className="wa-menu-item" onClick={() => setMediaGalleryOpen(true)}>
+                <ImageIcon size={16} color="var(--accent)" /> Media, docs &amp; links
+              </button>
+              <button type="button" className="wa-menu-item" onClick={() => setWallpaperOpen(true)}>
+                <Palette size={16} color="var(--accent)" /> Wallpaper
+              </button>
+              <button type="button" className="wa-menu-item" onClick={onOpenSettings}>
+                <Settings size={16} color="var(--hint)" /> Settings
+              </button>
+            </div>
+          )}
         </header>
+
+        {pinnedMsg && (
+          <div className="wa-pin-banner">
+            <Pin size={14} color="var(--accent)" />
+            <button
+              type="button"
+              onClick={() => scrollToMessage(pinnedMsg.id)}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                textAlign: 'left',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              <b style={{ color: 'var(--accent)', marginRight: '6px' }}>Pinned:</b>
+              {waPrefs.editedMap[pinnedMsg.id]?.text ?? pinnedMsg.text ?? pinnedMsg.fileName ?? pinnedMsg.type}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => updateWaPrefs({ pinnedId: null })}
+              style={{ width: 24, height: 24 }}
+              aria-label="Unpin"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
 
         {searchOpen && (
           <div
@@ -829,6 +999,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
+          className={waPrefs.wallpaper === 'doodle' ? 'wa-doodle-layer' : undefined}
           style={{
             flex: 1,
             overflowY: 'auto',
@@ -836,6 +1007,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             display: 'flex',
             flexDirection: 'column',
             gap: '4px',
+            ...wallpaperStyle,
           }}
         >
           {hasOlder && (
@@ -1046,8 +1218,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           <button type="button" className="msg-action-btn" aria-label="Reply" title="Reply" onClick={() => startReply(msg)}>
                             <Reply size={13} />
                           </button>
+                          <button
+                            type="button"
+                            className="msg-action-btn"
+                            aria-label="Pin"
+                            title={waPrefs.pinnedId === msg.id ? 'Unpin' : 'Pin'}
+                            onClick={() => togglePin(msg.id)}
+                          >
+                            <Pin size={13} color={waPrefs.pinnedId === msg.id ? 'var(--accent)' : undefined} />
+                          </button>
+                          {isMine && msg.type === 'TEXT' && (Date.now() - msg.timestamp) < 15 * 60 * 1000 && (
+                            <button type="button" className="msg-action-btn" aria-label="Edit" title="Edit message" onClick={() => startEdit(msg)}>
+                              <Pencil size={13} />
+                            </button>
+                          )}
                           {msg.text && (
-                            <button type="button" className="msg-action-btn" aria-label="Copy" onClick={() => handleCopy(msg.text)}>
+                            <button type="button" className="msg-action-btn" aria-label="Copy" onClick={() => handleCopy(waPrefs.editedMap[msg.id]?.text ?? msg.text)}>
                               <Copy size={13} />
                             </button>
                           )}
@@ -1232,24 +1418,58 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </div>
                       ) : (
                         <div
+                          className={`wa-bubble ${isMine ? 'mine' : 'theirs'} ${!sameAsPrev ? (isMine ? 'tail-out' : 'tail-in') : ''}`}
                           style={{
-                            maxWidth: 'min(70vw, 440px)',
-                            borderRadius,
-                            background: isMine ? 'var(--accent-gradient)' : 'var(--received)',
-                            padding: '10px 15px',
+                            maxWidth: 'min(72vw, 460px)',
+                            padding: '7px 10px 6px 11px',
                             fontSize: '14.5px',
-                            lineHeight: '21px',
+                            lineHeight: '20px',
                             wordBreak: 'break-word',
                             whiteSpace: 'pre-wrap',
-                            boxShadow: isMine ? '0 4px 16px rgba(75,72,214,0.22)' : 'none',
                           }}
                         >
-                          {msg.text}
+                          <span>{waPrefs.editedMap[msg.id]?.text ?? msg.text}</span>
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '3px',
+                              marginLeft: '8px',
+                              verticalAlign: 'bottom',
+                              fontSize: '10.5px',
+                              color: isMine ? 'rgba(233,237,239,0.72)' : 'var(--hint)',
+                              float: 'right',
+                              marginTop: '4px',
+                            }}
+                          >
+                            {waPrefs.editedMap[msg.id] && <span>Edited</span>}
+                            <span>{formatTime(msg.timestamp)}</span>
+                            {isMine && !msg.isDeleted && (
+                              msg.status === 'PENDING' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onRetryMessage?.(msg.id)}
+                                  title="Pending — tap to retry"
+                                  style={{ display: 'inline-flex', padding: 0, color: 'inherit' }}
+                                >
+                                  <Clock size={11} />
+                                </button>
+                              ) : msg.status === 'UPLOADING' ? (
+                                <Clock size={11} />
+                              ) : msg.status === 'SENT' ? (
+                                <Check size={13} color="currentColor" />
+                              ) : msg.status === 'DELIVERED' ? (
+                                <CheckCheck size={13} color="currentColor" />
+                              ) : msg.status === 'SEEN' ? (
+                                <CheckCheck size={13} color="var(--tick-blue)" />
+                              ) : null
+                            )}
+                          </span>
                         </div>
                       )}
                     </div>
 
-                    {showMeta && (
+                    {showMeta && msg.type !== 'TEXT' && (
                       <div
                         style={{
                           display: 'flex',
@@ -1473,24 +1693,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 boxShadow: '0 8px 30px rgba(0,0,0,0.4)',
               }}
             >
-              {emojiOpen && (
-                <div className="emoji-popover">
-                  {QUICK_EMOJIS.map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      className="emoji-btn"
-                      onClick={() => {
-                        const next = draft + em;
-                        setDraft(next);
-                        onDraftChange(next);
-                        inputRef.current?.focus();
-                      }}
-                    >
-                      {em}
-                    </button>
-                  ))}
+              {editingMsgId && (
+                <div
+                  className="reply-composer-bar"
+                  style={{ position: 'absolute', bottom: '62px', left: 0, right: 0, zIndex: 25 }}
+                >
+                  <Pencil size={15} color="var(--accent)" />
+                  <div style={{ flex: 1, fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+                    Editing message — press Enter to save
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 26, height: 26 }}
+                    onClick={() => {
+                      setEditingMsgId(null);
+                      setDraft('');
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
                 </div>
+              )}
+
+              {emojiOpen && (
+                <EmojiPickerPopup
+                  onPick={(em) => {
+                    const next = draft + em;
+                    setDraft(next);
+                    onDraftChange(next);
+                    inputRef.current?.focus();
+                  }}
+                  onClose={() => setEmojiOpen(false)}
+                />
               )}
 
               {attachOpen && (
@@ -1596,17 +1831,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   type="button"
                   aria-label="Send message"
                   onClick={handleSend}
-                  style={{
-                    width: '40px',
-                    height: '40px',
-                    borderRadius: '50%',
-                    background: 'var(--accent-gradient)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                    boxShadow: '0 4px 16px rgba(75,72,214,0.4)',
-                  }}
+                  className="wa-send-btn"
                 >
                   <Send size={17} color="#FFFFFF" />
                 </button>
@@ -1616,24 +1841,42 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   aria-label="Record voice message"
                   onClick={startVoiceRecording}
                   title="Record voice message"
-                  style={{
-                    width: '40px',
-                    height: '40px',
-                    borderRadius: '50%',
-                    background: 'var(--received)',
-                    border: '1px solid var(--border-subtle)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                  }}
+                  className="wa-send-btn"
                 >
-                  <Mic size={18} color="#F5F5F7" />
+                  <Mic size={18} color="#FFFFFF" />
                 </button>
               )}
             </div>
           )}
         </div>
+
+        {mediaGalleryOpen && (
+          <MediaGalleryModal
+            messages={messages}
+            onClose={() => setMediaGalleryOpen(false)}
+            onJumpToMessage={scrollToMessage}
+            onViewMedia={(src, fileName) => {
+              setMediaGalleryOpen(false);
+              setViewerItem({ src, fileName });
+            }}
+          />
+        )}
+
+        {wallpaperOpen && (
+          <WallpaperPickerModal
+            theme={waPrefs.theme}
+            activeId={waPrefs.wallpaper}
+            onSelectPreset={(id) => {
+              updateWaPrefs({ wallpaper: id });
+              showToast('Wallpaper updated');
+            }}
+            onSelectCustomImage={(dataUrl) => {
+              updateWaPrefs({ wallpaper: 'custom', customWallpaperUrl: dataUrl });
+              showToast('Custom wallpaper applied');
+            }}
+            onClose={() => setWallpaperOpen(false)}
+          />
+        )}
 
         {/* Lightbox Image Viewer with Download */}
         {viewerItem && (

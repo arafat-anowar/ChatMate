@@ -930,6 +930,18 @@ class ChatRepository(
         }
     }
 
+    /** Loads non-deleted media (Photos, Videos, Voice, Files) newest-first straight from SQLCipher Room. */
+    suspend fun loadGalleryMediaMessages(): List<ChatMessage> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val myUid = _currentUid.value.orEmpty()
+        messageDao.getMediaMessagesNewestFirst().map { decryptRowOnDemand(it, myUid) }
+    }
+
+    /** Loads recent text messages (up to 500) to extract clickable https:// links without lag. */
+    suspend fun loadGalleryLinkMessages(): List<ChatMessage> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val myUid = _currentUid.value.orEmpty()
+        messageDao.getRecentTextMessages(500).map { decryptRowOnDemand(it, myUid) }
+    }
+
     /** Decrypt an encrypted media file strictly on demand into temporary cacheDir/decrypted/. */
     fun decryptMediaForViewing(message: ChatMessage): File? {
         val key = message.mediaKeyBase64 ?: return null
@@ -1126,6 +1138,70 @@ class ChatRepository(
         uploaded
     }
 
+    /**
+     * Approves a WhatsApp-style QR code scanned from ChatMate Web.
+     * Encrypts the local history sync key with the PC's ephemeral ECDH public key
+     * so not even the Cloudflare Worker can read messages or passphrases.
+     */
+    suspend fun approveQrLink(qrPayload: String): Result<Unit> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        runCatching {
+            require(AppConfig.isR2Configured) {
+                "R2_WORKER_URL is not configured in local.properties."
+            }
+            val cleaned = qrPayload.trim()
+            require(cleaned.startsWith("chatmate-link://")) {
+                "Not a valid ChatMate Web QR code."
+            }
+            val bodyPart = cleaned.removePrefix("chatmate-link://")
+            val sepIdx = bodyPart.indexOf('|')
+            require(sepIdx > 0) { "Invalid QR code payload." }
+            val sessionId = bodyPart.substring(0, sepIdx).trim()
+            val pcPubKey = java.net.URLDecoder.decode(bodyPart.substring(sepIdx + 1).trim(), "UTF-8")
+            require(sessionId.matches(Regex("^[0-9a-f]{32}$"))) { "Invalid QR session ID." }
+            require(pcPubKey.length >= 40) { "Invalid QR public key." }
+
+            val idToken = auth?.currentUser?.getIdToken(false)?.await()?.token
+                ?: error("Not signed in — please sign in on your phone first.")
+
+            val historyKeyB64 = historyCrypto.exportKeyBase64()
+            val encHistoryKey = if (!historyKeyB64.isNullOrBlank()) {
+                ecdhBridge.encrypt(historyKeyB64, pcPubKey, sessionId)
+            } else {
+                ""
+            }
+
+            val jsonBody = org.json.JSONObject().apply {
+                put("sessionId", sessionId)
+                put("androidEcdhPubKey", ecdhBridge.publicKeySpkiBase64)
+                put("encryptedHistoryKey", encHistoryKey)
+            }.toString()
+
+            val mediaType = okhttp3.MediaType.Companion.run { "application/json; charset=utf-8".toMediaType() }
+            val reqBody = okhttp3.RequestBody.Companion.run { jsonBody.toRequestBody(mediaType) }
+            val request = okhttp3.Request.Builder()
+                .url("${AppConfig.r2WorkerUrl}/link/approve")
+                .addHeader("Authorization", "Bearer $idToken")
+                .post(reqBody)
+                .build()
+
+            okhttp3.OkHttpClient().newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = resp.body.string().take(200)
+                    error("Could not link device (HTTP ${resp.code}): $err")
+                }
+            }
+        }
+    }
+
+    suspend fun hasCloudHistoryCanary(): Boolean {
+        val db = firestore ?: return false
+        return runCatching {
+            val snap = db.collection("history").document(HistoryCrypto.CANARY_ID).get().await()
+            quotaTracker.recordReads(1)
+            snap.exists()
+        }.getOrDefault(false)
+    }
+
     suspend fun archiveHistoryToR2(onProgress: (String) -> Unit): Result<Pair<Int, Long>> = runCatching {
         val myUid = _currentUid.value ?: error("Not signed in.")
         val partnerUid = AppConfig.partnerUidFor(myUid) ?: error("Partner UID not configured.")
@@ -1223,20 +1299,32 @@ class ChatRepository(
         count to encBytes.size.toLong()
     }
 
-    suspend fun restoreHistoryFromR2(onProgress: (String) -> Unit): Result<Int> = runCatching {
+    suspend fun restoreHistoryFromR2(
+        allowMissing: Boolean = false,
+        onProgress: (String) -> Unit
+    ): Result<Int> = runCatching {
         val myUid = _currentUid.value ?: error("Not signed in.")
         val db = firestore ?: error("Firebase is not initialized.")
         require(historyCrypto.hasKey()) { "Enable Cloud History Sync passphrase first." }
-        require(AppConfig.isR2Configured) { "Cloudflare R2 is not configured (add R2_WORKER_URL to local.properties)." }
+        if (!AppConfig.isR2Configured) {
+            if (allowMissing) return@runCatching 0
+            error("Cloudflare R2 is not configured (add R2_WORKER_URL to local.properties).")
+        }
 
         onProgress("Reading archive index…")
         val archSnap = db.collection("history").document(HistoryCrypto.ARCHIVE_ID).get().await()
         quotaTracker.recordReads(1)
-        require(archSnap.exists()) { "No R2 history archive found yet." }
+        if (!archSnap.exists()) {
+            if (allowMissing) return@runCatching 0
+            error("No R2 history archive found yet.")
+        }
         val ct = archSnap.getString("ciphertext").orEmpty()
         val meta = org.json.JSONObject(historyCrypto.decrypt(ct, HistoryCrypto.ARCHIVE_ID))
-        val archives = meta.optJSONArray("archives") ?: error("R2 history archive list is empty.")
-        require(archives.length() > 0) { "R2 history archive list is empty." }
+        val archives = meta.optJSONArray("archives")
+        if (archives == null || archives.length() == 0) {
+            if (allowMissing) return@runCatching 0
+            error("R2 history archive list is empty.")
+        }
 
         val token = auth?.currentUser?.getIdToken(false)?.await()?.token
             ?: error("Auth token unavailable. Sign in again.")

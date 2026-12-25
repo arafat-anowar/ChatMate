@@ -147,6 +147,7 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
 
     implementation(libs.okhttp)
+    implementation(libs.zxing.android.embedded)
 
     implementation(libs.coil.compose)
     implementation(libs.androidx.media3.exoplayer)

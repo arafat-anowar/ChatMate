@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -103,6 +104,7 @@ fun SettingsScreen(
     onUploadLocalHistory: () -> Unit,
     onArchiveToR2: () -> Unit,
     onRestoreFromR2: () -> Unit,
+    onLinkDeviceQr: () -> Unit,
     onBack: () -> Unit,
     onPickProfilePhoto: () -> Unit,
     onRemoveProfilePhoto: () -> Unit,
@@ -570,6 +572,20 @@ fun SettingsScreen(
                     onClick = onOpenSafetyCode
                 )
             }
+            }
+
+            // Linked Devices (opens dedicated sleek LinkedDevicesScreen)
+            if (activeTab == "All" || activeTab == "Security" || activeTab == "Status") {
+                SectionHeader("LINKED DEVICES")
+                SectionCard {
+                    SettingsRow(
+                        icon = Icons.Filled.QrCodeScanner,
+                        title = "Linked devices",
+                        subtitle = "Link PC / Web browser with QR code & manage sessions",
+                        tint = ChatMateColors.AccentBright,
+                        onClick = onLinkDeviceQr
+                    )
+                }
             }
 
             // Cloud History Sync (Option B)

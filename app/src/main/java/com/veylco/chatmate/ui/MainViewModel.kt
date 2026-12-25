@@ -62,6 +62,13 @@ data class SettingsUiState(
     val isError: Boolean = false
 )
 
+data class RestorePromptUiState(
+    val visible: Boolean = false,
+    val isBusy: Boolean = false,
+    val progress: String? = null,
+    val error: String? = null
+)
+
 class MainViewModel(
     private val appContext: Context,
     val repository: ChatRepository,
@@ -92,7 +99,97 @@ class MainViewModel(
     val securitySettings: StateFlow<SecuritySettings> = securityPreferences.settings
     val historySyncEnabled: StateFlow<Boolean> = repository.historySyncEnabled
 
+    private val _restorePromptState = MutableStateFlow(RestorePromptUiState())
+    val restorePromptState: StateFlow<RestorePromptUiState> = _restorePromptState.asStateFlow()
+    private var restorePromptDismissedSession = false
+
+    fun checkAutoRestorePrompt() {
+        if (repository.historySyncEnabled.value || restorePromptDismissedSession) return
+        if (_restorePromptState.value.visible) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (repository.hasCloudHistoryCanary() && !repository.historySyncEnabled.value && !restorePromptDismissedSession) {
+                _restorePromptState.value = RestorePromptUiState(visible = true)
+            }
+        }
+    }
+
+    fun dismissAutoRestorePrompt() {
+        restorePromptDismissedSession = true
+        _restorePromptState.value = RestorePromptUiState(visible = false)
+    }
+
+    fun confirmAutoRestorePrompt(passphrase: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _restorePromptState.value = RestorePromptUiState(
+                visible = true,
+                isBusy = true,
+                progress = "Verifying passphrase…"
+            )
+            val enableRes = repository.enableHistorySync(passphrase)
+            if (enableRes.isFailure) {
+                _restorePromptState.value = RestorePromptUiState(
+                    visible = true,
+                    isBusy = false,
+                    error = enableRes.exceptionOrNull()?.message ?: "Wrong Sync Passphrase."
+                )
+                return@launch
+            }
+            val restored = repository.restoreHistoryFromR2(allowMissing = true) { label ->
+                _restorePromptState.value = RestorePromptUiState(
+                    visible = true,
+                    isBusy = true,
+                    progress = label
+                )
+            }.getOrDefault(0)
+            _restorePromptState.value = RestorePromptUiState(visible = false)
+            _settingsState.value = SettingsUiState(
+                statusMessage = if (restored > 0) {
+                    "Restored $restored message(s) — auto-sync active!"
+                } else {
+                    "Cloud History Sync enabled — auto-sync active!"
+                }
+            )
+        }
+    }
+
     private val _isSettingsOpen = MutableStateFlow(false)
+
+    private val _isGalleryOpen = MutableStateFlow(false)
+    val isGalleryOpen: StateFlow<Boolean> = _isGalleryOpen.asStateFlow()
+
+    private val _galleryMedia = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val galleryMedia: StateFlow<List<ChatMessage>> = _galleryMedia.asStateFlow()
+
+    private val _galleryLinkMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val galleryLinkMessages: StateFlow<List<ChatMessage>> = _galleryLinkMessages.asStateFlow()
+
+    private val _isGalleryLoading = MutableStateFlow(false)
+    val isGalleryLoading: StateFlow<Boolean> = _isGalleryLoading.asStateFlow()
+
+    fun openMediaGallery() {
+        _isGalleryOpen.value = true
+        _isGalleryLoading.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            _galleryMedia.value = repository.loadGalleryMediaMessages()
+            _galleryLinkMessages.value = repository.loadGalleryLinkMessages()
+            _isGalleryLoading.value = false
+        }
+    }
+
+    fun closeMediaGallery() {
+        _isGalleryOpen.value = false
+    }
+
+    private val _isLinkedDevicesOpen = MutableStateFlow(false)
+    val isLinkedDevicesOpen: StateFlow<Boolean> = _isLinkedDevicesOpen.asStateFlow()
+
+    fun openLinkedDevices() {
+        _isLinkedDevicesOpen.value = true
+    }
+
+    fun closeLinkedDevices() {
+        _isLinkedDevicesOpen.value = false
+    }
     val isSettingsOpen: StateFlow<Boolean> = _isSettingsOpen.asStateFlow()
 
     private val _settingsState = MutableStateFlow(SettingsUiState())
@@ -186,7 +283,7 @@ class MainViewModel(
     fun restoreHistoryFromR2() {
         viewModelScope.launch(Dispatchers.IO) {
             _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Checking R2 archive…")
-            val result = repository.restoreHistoryFromR2 { label ->
+            val result = repository.restoreHistoryFromR2(allowMissing = false) { label ->
                 _settingsState.value = SettingsUiState(isBusy = true, statusMessage = label)
             }
             _settingsState.value = if (result.isSuccess) {
@@ -198,6 +295,21 @@ class MainViewModel(
                 )
             }
             runSyncDiagnostics()
+        }
+    }
+
+    fun approveQrLink(qrPayload: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _settingsState.value = SettingsUiState(isBusy = true, statusMessage = "Linking PC / Web browser…")
+            val res = repository.approveQrLink(qrPayload)
+            _settingsState.value = if (res.isSuccess) {
+                SettingsUiState(statusMessage = "Browser linked! Syncing all messages automatically.")
+            } else {
+                SettingsUiState(
+                    statusMessage = res.exceptionOrNull()?.message ?: "Failed to link browser.",
+                    isError = true
+                )
+            }
         }
     }
 
