@@ -15,7 +15,7 @@ import { clearAllMessages, getAllMessages, markMessageDeleted, putMessage, putMe
 import { decryptBackupFile, exportEncryptedBackupBlob } from './lib/crypto';
 import { decryptEcdhMessage, encryptEcdhMessage, getOrCreateWebEcdhIdentity, getWebDeviceId } from './lib/ecdh';
 import { PreparedWebMedia, decryptMediaBytes, encryptMediaBytes } from './lib/media';
-import { deleteEncryptedMedia, downloadEncryptedMedia, isSupabaseConfigured, uploadEncryptedMedia } from './lib/supabaseStorage';
+import { deleteEncryptedMedia, downloadEncryptedMedia, getActiveStorageLabel, isR2Configured, isSupabaseConfigured, uploadEncryptedMedia } from './lib/supabaseStorage';
 import {
   loadBackupMeta,
   loadSecuritySettings,
@@ -522,8 +522,9 @@ export const App: React.FC = () => {
                 reader.onerror = () => reject(reader.error);
                 reader.readAsDataURL(blob);
               });
-              // Only the partner's copy deletes the temporary cloud blob so self-sync/other devices can still fetch it
-              if (!isSelfSync) {
+              // Keep encrypted media in Cloudflare R2 (10 GB free, $0 egress) for multi-device sync;
+              // only auto-delete when using Supabase temporary relay without Option B.
+              if (!isSelfSync && !isR2Configured()) {
                 deleteEncryptedMedia(payload.mp, idToken).catch(() => undefined);
               }
             } catch {
@@ -1564,9 +1565,9 @@ export const App: React.FC = () => {
       }
 
       items.push({
-        label: 'Supabase Storage',
+        label: isR2Configured() ? 'Media Storage (Cloudflare R2)' : 'Media Storage',
         state: isSupabaseConfigured() ? 'ok' : 'warn',
-        detail: isSupabaseConfigured() ? 'Configured for media' : 'Not configured in env',
+        detail: isSupabaseConfigured() ? getActiveStorageLabel() : 'Add VITE_R2_WORKER_URL or Supabase',
       });
 
       const pendingCount = messagesRef.current.filter(

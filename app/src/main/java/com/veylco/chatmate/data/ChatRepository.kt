@@ -302,9 +302,17 @@ class ChatRepository(
         }
 
         items += SyncCheckItem(
-            label = "Supabase Storage",
-            state = if (AppConfig.isSupabaseConfigured) SyncCheckState.OK else SyncCheckState.WARN,
-            detail = if (AppConfig.isSupabaseConfigured) "Configured for media" else "Not configured"
+            label = when {
+                AppConfig.isR2Configured -> "Media Storage (Cloudflare R2)"
+                AppConfig.isSupabaseConfigured -> "Media Storage (Supabase)"
+                else -> "Media Storage (Cloudflare R2)"
+            },
+            state = if (AppConfig.isMediaStorageConfigured) SyncCheckState.OK else SyncCheckState.WARN,
+            detail = when {
+                AppConfig.isR2Configured -> "Cloudflare R2 (10 GB Free · E2EE)"
+                AppConfig.isSupabaseConfigured -> "Supabase Storage (fallback)"
+                else -> "Not configured — add R2_WORKER_URL or Supabase"
+            }
         )
         items += SyncCheckItem(
             label = "Push Edge Function",
@@ -1263,7 +1271,7 @@ class ChatRepository(
                 }
             )
             if (uploadResult.isFailure) {
-                val errMsg = uploadResult.exceptionOrNull()?.message ?: "Supabase upload failed."
+                val errMsg = uploadResult.exceptionOrNull()?.message ?: "Media upload failed."
                 Log.e(TAG, "Media upload failed: $errMsg")
                 _lastSendError.value = "Media upload failed: $errMsg"
                 messageDao.updateStatus(entity.id, MessageStatus.PENDING.name, 0f)
@@ -1503,8 +1511,9 @@ class ChatRepository(
                 val download = storageClient.downloadEncryptedObject(mediaObjectPath, idToken)
                 if (download.isSuccess) {
                     mediaStore.saveCiphertextBytes(logicalId, download.getOrThrow())
-                    // Only the partner's copy deletes the temporary cloud object so self-sync copies can still fetch it.
-                    if (!isSelfSync) {
+                    // Keep encrypted blobs in 10 GB free Cloudflare R2 for multi-device sync;
+                    // only auto-delete temporary Supabase objects after partner receives them.
+                    if (!isSelfSync && !AppConfig.isR2Configured) {
                         storageClient.deleteObject(mediaObjectPath, idToken)
                     }
                 } else if (!isSelfSync) {

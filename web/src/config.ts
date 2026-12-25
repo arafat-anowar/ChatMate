@@ -10,6 +10,7 @@ export const appConfig = {
   supabaseAnonKey: import.meta.env.VITE_SUPABASE_ANON_KEY ?? '',
   supabaseMediaBucket: import.meta.env.VITE_SUPABASE_MEDIA_BUCKET || 'chatmate-media',
   supabasePushFunctionUrl: import.meta.env.VITE_SUPABASE_PUSH_FUNCTION_URL ?? '',
+  r2WorkerUrl: (import.meta.env.VITE_R2_WORKER_URL ?? '').replace(/\/$/, ''),
   allowedUidA: import.meta.env.VITE_ALLOWED_UID_A ?? '',
   allowedUidB: import.meta.env.VITE_ALLOWED_UID_B ?? '',
   userNameA: import.meta.env.VITE_USER_NAME_A || 'Partner A',

@@ -50,6 +50,7 @@ jobs:
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_SUPABASE_MEDIA_BUCKET: ${{ secrets.VITE_SUPABASE_MEDIA_BUCKET }}
           VITE_SUPABASE_PUSH_FUNCTION_URL: ${{ secrets.VITE_SUPABASE_PUSH_FUNCTION_URL }}
+          VITE_R2_WORKER_URL: ${{ secrets.VITE_R2_WORKER_URL }}
           VITE_ALLOWED_UID_A: ${{ secrets.VITE_ALLOWED_UID_A }}
           VITE_ALLOWED_UID_B: ${{ secrets.VITE_ALLOWED_UID_B }}
           VITE_USER_NAME_A: ${{ secrets.VITE_USER_NAME_A }}

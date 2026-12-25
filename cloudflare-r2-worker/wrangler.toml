@@ -1,0 +1,14 @@
+name = "chatmate-r2-worker"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+# Bind your private Cloudflare R2 bucket named "chatmate-media"
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "chatmate-media"
+
+# Set these in Cloudflare Dashboard -> Workers -> Settings -> Variables (or via `wrangler secret put`):
+#   FIREBASE_PROJECT_ID = "your-firebase-project-id"
+#   ALLOWED_UID_A       = "uid-of-partner-a"
+#   ALLOWED_UID_B       = "uid-of-partner-b"
+#   ALLOWED_ORIGIN      = "https://arafat-anowar.github.io"

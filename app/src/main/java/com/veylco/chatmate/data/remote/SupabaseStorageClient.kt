@@ -13,10 +13,8 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Minimal Supabase Storage REST client authenticated via Firebase ID token
- * (Supabase third-party auth with Firebase Auth and custom "role: authenticated" claim).
- *
- * Uses short-lived signed URLs for downloads and deletes encrypted objects immediately after receipt.
+ * E2EE media storage client supporting Cloudflare R2 (preferred, via Firebase-verified Worker)
+ * with automatic fallback to Supabase Storage REST when R2_WORKER_URL is not configured.
  */
 class SupabaseStorageClient(
     private val httpClient: OkHttpClient = defaultHttpClient()
@@ -29,39 +27,64 @@ class SupabaseStorageClient(
         onProgress: (Float) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            require(AppConfig.isSupabaseConfigured) {
-                "Supabase is not configured. Add SUPABASE_URL and SUPABASE_ANON_KEY to local.properties."
-            }
-            val url = "${AppConfig.supabaseUrl}/storage/v1/object/${AppConfig.supabaseMediaBucket}/$objectPath"
             val body = ProgressRequestBody(
                 content = encryptedBytes,
                 contentType = "application/octet-stream".toMediaType(),
                 onProgress = onProgress
             )
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("Authorization", "Bearer $firebaseIdToken")
-                .addHeader("apikey", AppConfig.supabaseAnonKey)
-                .post(body)
-                .build()
+            val request = if (AppConfig.isR2Configured) {
+                val url = "${AppConfig.r2WorkerUrl}/object/${objectPath.trimStart('/')}"
+                Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $firebaseIdToken")
+                    .put(body)
+                    .build()
+            } else {
+                require(AppConfig.isSupabaseConfigured) {
+                    "Media storage is not configured. Add R2_WORKER_URL (or SUPABASE_URL & SUPABASE_ANON_KEY) to local.properties."
+                }
+                val url = "${AppConfig.supabaseUrl}/storage/v1/object/${AppConfig.supabaseMediaBucket}/$objectPath"
+                Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $firebaseIdToken")
+                    .addHeader("apikey", AppConfig.supabaseAnonKey)
+                    .post(body)
+                    .build()
+            }
 
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    error("Media upload failed (HTTP ${response.code}).")
+                    val provider = if (AppConfig.isR2Configured) "R2" else "Supabase"
+                    error("$provider media upload failed (HTTP ${response.code}).")
                 }
             }
             onProgress(1f)
         }
     }
 
-    /** Create a short-lived signed URL (default 120 seconds) and download the encrypted bytes. */
+    /** Download encrypted media bytes from Cloudflare R2 Worker or via Supabase signed URL. */
     suspend fun downloadEncryptedObject(
         objectPath: String,
         firebaseIdToken: String,
         expiresInSeconds: Int = 120
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
-            require(AppConfig.isSupabaseConfigured) { "Supabase is not configured." }
+            if (AppConfig.isR2Configured) {
+                val url = "${AppConfig.r2WorkerUrl}/object/${objectPath.trimStart('/')}"
+                val request = Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $firebaseIdToken")
+                    .get()
+                    .build()
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        error("R2 media download failed (HTTP ${response.code}).")
+                    }
+                    return@runCatching response.body.bytes()
+                }
+            }
+
+            require(AppConfig.isSupabaseConfigured) { "Media storage is not configured." }
             val signUrl =
                 "${AppConfig.supabaseUrl}/storage/v1/object/sign/${AppConfig.supabaseMediaBucket}/$objectPath"
             val payload = JSONObject().put("expiresIn", expiresInSeconds).toString()
@@ -101,24 +124,34 @@ class SupabaseStorageClient(
         }
     }
 
-    /** Delete the temporary encrypted object from Supabase Storage after receiver saves it locally. */
+    /** Delete an encrypted object from Cloudflare R2 or Supabase Storage. */
     suspend fun deleteObject(
         objectPath: String,
         firebaseIdToken: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            if (!AppConfig.isSupabaseConfigured) return@runCatching
-            val url =
-                "${AppConfig.supabaseUrl}/storage/v1/object/${AppConfig.supabaseMediaBucket}/$objectPath"
-            val request = Request.Builder()
-                .url(url)
-                .addHeader("Authorization", "Bearer $firebaseIdToken")
-                .addHeader("apikey", AppConfig.supabaseAnonKey)
-                .delete()
-                .build()
+            val request = if (AppConfig.isR2Configured) {
+                val url = "${AppConfig.r2WorkerUrl}/object/${objectPath.trimStart('/')}"
+                Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $firebaseIdToken")
+                    .delete()
+                    .build()
+            } else {
+                if (!AppConfig.isSupabaseConfigured) return@runCatching
+                val url =
+                    "${AppConfig.supabaseUrl}/storage/v1/object/${AppConfig.supabaseMediaBucket}/$objectPath"
+                Request.Builder()
+                    .url(url)
+                    .addHeader("Authorization", "Bearer $firebaseIdToken")
+                    .addHeader("apikey", AppConfig.supabaseAnonKey)
+                    .delete()
+                    .build()
+            }
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful && response.code != 404) {
-                    error("Media delete failed (HTTP ${response.code}).")
+                    val provider = if (AppConfig.isR2Configured) "R2" else "Supabase"
+                    error("$provider media delete failed (HTTP ${response.code}).")
                 }
             }
         }

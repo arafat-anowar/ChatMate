@@ -38,6 +38,7 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+        buildConfigField("String", "R2_WORKER_URL", quoted(localProp("R2_WORKER_URL")))
         buildConfigField("String", "SUPABASE_URL", quoted(localProp("SUPABASE_URL")))
         buildConfigField("String", "SUPABASE_ANON_KEY", quoted(localProp("SUPABASE_ANON_KEY")))
         buildConfigField(

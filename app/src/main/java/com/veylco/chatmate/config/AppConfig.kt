@@ -7,6 +7,7 @@ import com.veylco.chatmate.BuildConfig
  * and app/google-services.json. No real Firebase/Supabase IDs or secrets live in source control.
  */
 object AppConfig {
+    val r2WorkerUrl: String = BuildConfig.R2_WORKER_URL.trimEnd('/')
     val supabaseUrl: String = BuildConfig.SUPABASE_URL.trimEnd('/')
     val supabaseAnonKey: String = BuildConfig.SUPABASE_ANON_KEY
     val supabaseMediaBucket: String = BuildConfig.SUPABASE_MEDIA_BUCKET.ifBlank { "chatmate-media" }
@@ -29,8 +30,14 @@ object AppConfig {
             if (allowedUidB.isNotBlank()) add(allowedUidB)
         }
 
+    val isR2Configured: Boolean
+        get() = r2WorkerUrl.startsWith("https://")
+
     val isSupabaseConfigured: Boolean
         get() = supabaseUrl.startsWith("https://") && supabaseAnonKey.isNotBlank()
+
+    val isMediaStorageConfigured: Boolean
+        get() = isR2Configured || isSupabaseConfigured
 
     val isPushFunctionConfigured: Boolean
         get() = supabasePushFunctionUrl.startsWith("https://")

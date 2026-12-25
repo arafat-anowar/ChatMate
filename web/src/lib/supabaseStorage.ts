@@ -1,12 +1,25 @@
 import { appConfig } from '../config';
 
+export function isR2Configured(): boolean {
+  return appConfig.r2WorkerUrl.startsWith('https://');
+}
+
 export function isSupabaseConfigured(): boolean {
   return Boolean(
-    appConfig.supabaseUrl.startsWith('https://') && appConfig.supabaseAnonKey
+    isR2Configured() ||
+      (appConfig.supabaseUrl.startsWith('https://') && appConfig.supabaseAnonKey)
   );
 }
 
-/** Uploads encrypted binary bytes to Supabase Storage private bucket with progress updates (0..1). */
+export function getActiveStorageLabel(): string {
+  if (isR2Configured()) return 'Cloudflare R2 (10 GB Free · E2EE)';
+  if (appConfig.supabaseUrl.startsWith('https://') && appConfig.supabaseAnonKey) {
+    return 'Supabase Storage (1 GB Free · E2EE)';
+  }
+  return 'Not configured';
+}
+
+/** Uploads encrypted binary bytes to Cloudflare R2 Worker (preferred) or Supabase Storage fallback. */
 export function uploadEncryptedMedia(
   objectPath: string,
   encryptedBytes: Uint8Array,
@@ -14,17 +27,21 @@ export function uploadEncryptedMedia(
   onProgress?: (fraction: number) => void
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (!isSupabaseConfigured()) {
-      reject(new Error('Supabase Storage is not configured in web/.env.local.'));
+    const useR2 = isR2Configured();
+    if (!useR2 && !isSupabaseConfigured()) {
+      reject(new Error('Configure VITE_R2_WORKER_URL or Supabase Storage first.'));
       return;
     }
-    const url = `${appConfig.supabaseUrl}/storage/v1/object/${appConfig.supabaseMediaBucket}/${objectPath}`;
+    const url = useR2
+      ? `${appConfig.r2WorkerUrl}/object/${objectPath}`
+      : `${appConfig.supabaseUrl}/storage/v1/object/${appConfig.supabaseMediaBucket}/${objectPath}`;
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', url, true);
+    xhr.open(useR2 ? 'PUT' : 'POST', url, true);
     xhr.setRequestHeader('Authorization', `Bearer ${firebaseIdToken}`);
-    xhr.setRequestHeader('apikey', appConfig.supabaseAnonKey);
+    if (!useR2) {
+      xhr.setRequestHeader('apikey', appConfig.supabaseAnonKey);
+    }
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.setRequestHeader('x-upsert', 'true');
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && onProgress) {
@@ -48,13 +65,22 @@ export function uploadEncryptedMedia(
   });
 }
 
-/** Downloads an encrypted object via a short-lived signed URL (120s). */
+/** Downloads encrypted binary bytes from Cloudflare R2 Worker (preferred) or Supabase signed URL. */
 export async function downloadEncryptedMedia(
   objectPath: string,
   firebaseIdToken: string
 ): Promise<Uint8Array> {
+  if (isR2Configured()) {
+    const dlResp = await fetch(`${appConfig.r2WorkerUrl}/object/${objectPath}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${firebaseIdToken}` },
+    });
+    if (!dlResp.ok) throw new Error(`R2 media download failed (HTTP ${dlResp.status}).`);
+    return new Uint8Array(await dlResp.arrayBuffer());
+  }
+
   if (!isSupabaseConfigured()) {
-    throw new Error('Supabase Storage is not configured.');
+    throw new Error('Media storage is not configured.');
   }
   const signUrl = `${appConfig.supabaseUrl}/storage/v1/object/sign/${appConfig.supabaseMediaBucket}/${objectPath}`;
   const signResp = await fetch(signUrl, {
@@ -80,11 +106,18 @@ export async function downloadEncryptedMedia(
   return new Uint8Array(await dlResp.arrayBuffer());
 }
 
-/** Deletes temporary encrypted object after receiver saves it locally. */
+/** Deletes an encrypted object from Cloudflare R2 Worker (preferred) or Supabase Storage. */
 export async function deleteEncryptedMedia(
   objectPath: string,
   firebaseIdToken: string
 ): Promise<void> {
+  if (isR2Configured()) {
+    await fetch(`${appConfig.r2WorkerUrl}/object/${objectPath}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${firebaseIdToken}` },
+    }).catch(() => undefined);
+    return;
+  }
   if (!isSupabaseConfigured()) return;
   const url = `${appConfig.supabaseUrl}/storage/v1/object/${appConfig.supabaseMediaBucket}/${objectPath}`;
   await fetch(url, {
