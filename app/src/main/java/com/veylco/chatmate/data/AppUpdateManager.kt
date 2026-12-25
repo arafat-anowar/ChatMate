@@ -9,17 +9,21 @@ import android.os.Build
 import android.os.Environment
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
-import com.veylco.chatmate.BuildConfig
-import com.veylco.chatmate.config.AppConfig
-import com.veylco.chatmate.service.NotificationHelper
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.ListenerRegistration
-import com.google.firebase.firestore.firestore
+import com.veylco.chatmate.BuildConfig
+import com.veylco.chatmate.config.AppConfig
+import com.veylco.chatmate.data.remote.CloudflareChatClient
+import com.veylco.chatmate.service.NotificationHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 data class AppUpdateInfo(
     val latestVersionCode: Int,
@@ -30,82 +34,71 @@ data class AppUpdateInfo(
 )
 
 /**
- * Listens to Firestore document `appConfig/update` for newer app releases.
+ * Checks Cloudflare Worker/D1 (`GET /api/app-update`) for newer app releases — zero Firestore dependency!
  * Whenever `latestVersionCode > BuildConfig.VERSION_CODE`, notifies the user and offers
  * one-tap APK download (via Android DownloadManager) or browser fallback.
- *
- * Firestore document shape (`appConfig/update`):
- *   latestVersionCode: number (e.g. 2)
- *   latestVersionName: string (e.g. "0.2")
- *   apkUrl: string (direct https:// link to .apk or release page)
- *   releaseNotes: string
- *   forceUpdate: boolean
  */
 class AppUpdateManager(private val context: Context) {
 
     private val appContext = context.applicationContext
+    private val cfClient = CloudflareChatClient()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
     val availableUpdate: StateFlow<AppUpdateInfo?> = _availableUpdate.asStateFlow()
 
-    private var listener: ListenerRegistration? = null
     private var notifiedVersionCode: Int = 0
     private var dismissedVersionCode: Int = 0
-
     private var lastCheckedAtMs: Long = 0L
 
     fun startListening() {
+        if (!AppConfig.isR2Configured) return
         val hasFirebase = runCatching { FirebaseApp.getApps(appContext).isNotEmpty() }.getOrDefault(false)
         if (!hasFirebase) return
-        val uid = runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
-        if (uid.isNullOrBlank() || !AppConfig.isAllowedUser(uid)) return
+        val user = runCatching { Firebase.auth.currentUser }.getOrNull() ?: return
+        if (!AppConfig.isAllowedUser(user.uid)) return
 
-        // Use a one-shot .get() with 15-min cooldown instead of a permanent snapshot listener (saves free-tier reads)
         val now = System.currentTimeMillis()
         if ((now - lastCheckedAtMs) < CHECK_COOLDOWN_MS) return
         lastCheckedAtMs = now
 
-        Firebase.firestore
-            .collection("appConfig")
-            .document("update")
-            .get()
-            .addOnSuccessListener { snap ->
-                if (snap == null || !snap.exists()) {
-                    _availableUpdate.value = null
-                    return@addOnSuccessListener
-                }
-                val latestCode = (snap.getLong("latestVersionCode") ?: 0L).toInt()
-                val latestName = snap.getString("latestVersionName").orEmpty().ifBlank { "v$latestCode" }
-                val apkUrl = snap.getString("apkUrl").orEmpty().trim()
-                val notes = snap.getString("releaseNotes").orEmpty().ifBlank {
-                    "A new version of the app is available."
-                }
-                val force = snap.getBoolean("forceUpdate") ?: false
-
-                if (latestCode > BuildConfig.VERSION_CODE && apkUrl.startsWith("https://")) {
-                    val info = AppUpdateInfo(
-                        latestVersionCode = latestCode,
-                        latestVersionName = latestName,
-                        apkUrl = apkUrl,
-                        releaseNotes = notes,
-                        forceUpdate = force
-                    )
-                    if (force || dismissedVersionCode < latestCode) {
-                        _availableUpdate.value = info
-                    }
-                    if (notifiedVersionCode < latestCode) {
-                        notifiedVersionCode = latestCode
-                        NotificationHelper.showAppUpdateNotification(appContext, latestName)
-                    }
-                } else {
-                    _availableUpdate.value = null
-                }
+        scope.launch {
+            val idToken = runCatching { user.getIdToken(false).await()?.token }.getOrNull() ?: return@launch
+            val obj = cfClient.getAppUpdate(idToken).getOrNull()
+            if (obj == null) {
+                _availableUpdate.value = null
+                return@launch
             }
+            val latestCode = obj.optInt("latestVersionCode", 0)
+            val latestName = obj.optString("latestVersionName").ifBlank { "v$latestCode" }
+            val apkUrl = obj.optString("apkUrl").trim()
+            val notes = obj.optString("releaseNotes").ifBlank {
+                "A new version of the app is available."
+            }
+            val force = obj.optBoolean("forceUpdate", false)
+
+            if (latestCode > BuildConfig.VERSION_CODE && apkUrl.startsWith("https://")) {
+                val info = AppUpdateInfo(
+                    latestVersionCode = latestCode,
+                    latestVersionName = latestName,
+                    apkUrl = apkUrl,
+                    releaseNotes = notes,
+                    forceUpdate = force
+                )
+                if (force || dismissedVersionCode < latestCode) {
+                    _availableUpdate.value = info
+                }
+                if (notifiedVersionCode < latestCode) {
+                    notifiedVersionCode = latestCode
+                    NotificationHelper.showAppUpdateNotification(appContext, latestName)
+                }
+            } else {
+                _availableUpdate.value = null
+            }
+        }
     }
 
-    fun stopListening() {
-        listener?.remove()
-        listener = null
-    }
+    fun stopListening() { /* one-shot Cloudflare check */ }
 
     fun dismissCurrentUpdate() {
         val current = _availableUpdate.value ?: return
@@ -118,7 +111,6 @@ class AppUpdateManager(private val context: Context) {
     fun startUpdateDownload(activityContext: Context, info: AppUpdateInfo) {
         val isDirectApk = info.apkUrl.substringBefore('?').endsWith(".apk", ignoreCase = true)
         if (!isDirectApk) {
-            // Open GitHub Release / Google Drive download link in browser
             val browserIntent = Intent(Intent.ACTION_VIEW, info.apkUrl.toUri()).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -158,7 +150,6 @@ class AppUpdateManager(private val context: Context) {
                 ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             }
         }.onFailure {
-            // Fallback to opening in browser
             val browserIntent = Intent(Intent.ACTION_VIEW, info.apkUrl.toUri()).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }

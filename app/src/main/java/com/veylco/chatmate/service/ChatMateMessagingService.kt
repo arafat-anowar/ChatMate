@@ -19,10 +19,16 @@ class ChatMateMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
+        val eventType = message.data["event"].orEmpty()
+        if (eventType == "app_update") {
+            val ver = message.data["versionName"].orEmpty().ifBlank { "latest" }
+            NotificationHelper.showAppUpdateNotification(applicationContext, ver)
+            return
+        }
         // Always show contentless notification, even in foreground.
         NotificationHelper.showContentlessMessageNotification(applicationContext)
 
-        // Opportunistically pull waiting encrypted messages from the Firestore relay
+        // Opportunistically pull waiting encrypted messages from the Cloudflare D1 relay
         // without posting a duplicate notification (onMessageReceived already posted one).
         val app = applicationContext as? ChatMateApp ?: return
         serviceScope.launch {

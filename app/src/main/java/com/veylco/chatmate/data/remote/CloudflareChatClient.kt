@@ -584,6 +584,37 @@ class CloudflareChatClient(
         }
     }
 
+    suspend fun getAppUpdate(idToken: String): Result<JSONObject?> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/app-update")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF app-update HTTP ${resp.code}")
+                    val obj = JSONObject(resp.body.string())
+                    if (obj.isNull("update")) null else obj.optJSONObject("update")
+                }
+            }
+        }
+
+    suspend fun registerPushToken(fcmToken: String, idToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().put("fcmToken", fcmToken).toString()
+                val req = Request.Builder()
+                    .url("${AppConfig.r2WorkerUrl}/api/push/register")
+                    .addHeader("Authorization", "Bearer $idToken")
+                    .post(payload.toRequestBody(jsonType))
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("CF push register HTTP ${resp.code}")
+                }
+            }
+        }
+
     private fun parsePartnerPresence(p: JSONObject?): CfPartnerPresence? {
         p ?: return null
         return CfPartnerPresence(

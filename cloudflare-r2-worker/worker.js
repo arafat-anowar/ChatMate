@@ -96,8 +96,100 @@ async function ensureD1Schema(db) {
       photo_base64 TEXT,
       updated_at INTEGER NOT NULL
     )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS push_tokens (
+      uid TEXT PRIMARY KEY,
+      fcm_token TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`),
   ]);
   d1SchemaReady = true;
+}
+
+let fcmAccessCache = { token: null, expiresAt: 0 };
+
+async function getFcmAccessToken(env) {
+  const now = Date.now();
+  if (fcmAccessCache.token && now < fcmAccessCache.expiresAt) {
+    return fcmAccessCache.token;
+  }
+  const raw = env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (!raw) return null;
+  const sa = JSON.parse(raw);
+  if (!sa.client_email || !sa.private_key) return null;
+  const key = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToPkcs8Bytes(sa.private_key),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const nowSec = Math.floor(now / 1000);
+  const headerB64 = bytesToBase64Url(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
+  const payloadB64 = bytesToBase64Url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        iss: sa.client_email,
+        sub: sa.client_email,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    )
+  );
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(signingInput));
+  const assertion = `${signingInput}.${bytesToBase64Url(new Uint8Array(sig))}`;
+  const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    }),
+  });
+  if (!tokenResp.ok) return null;
+  const tokenJson = await tokenResp.json();
+  if (!tokenJson.access_token) return null;
+  fcmAccessCache = {
+    token: tokenJson.access_token,
+    expiresAt: now + (Math.max(Number(tokenJson.expires_in || 3600) - 120, 60)) * 1000,
+  };
+  return fcmAccessCache.token;
+}
+
+async function sendFcmWakePush(db, recipientUid, env, extraData = null) {
+  try {
+    if (!env.FIREBASE_SERVICE_ACCOUNT_JSON || !env.FIREBASE_PROJECT_ID || !recipientUid) return false;
+    const row = await db.prepare('SELECT fcm_token FROM push_tokens WHERE uid = ?').bind(recipientUid).first();
+    const fcmToken = row?.fcm_token || '';
+    if (!fcmToken) return false;
+    const accessToken = await getFcmAccessToken(env);
+    if (!accessToken) return false;
+    const dataPayload = extraData && typeof extraData === 'object'
+      ? Object.fromEntries(Object.entries(extraData).map(([k, v]) => [String(k), String(v)]))
+      : { event: 'new_message' };
+    const fcmResp = await fetch(
+      `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          message: {
+            token: fcmToken,
+            data: dataPayload,
+            android: { priority: 'HIGH' },
+          },
+        }),
+      }
+    );
+    return fcmResp.ok;
+  } catch {
+    return false;
+  }
 }
 
 function getPartnerUid(callerUid, env) {
@@ -285,7 +377,7 @@ function jsonResp(body, status, headers) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
 
     if (request.method === 'OPTIONS') {
@@ -301,6 +393,7 @@ export default {
           qrLinkReady: Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON),
           d1Ready: Boolean(env.CHAT_DB),
           relayMode: Boolean(env.CHAT_DB),
+          fcmPushReady: Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON && env.CHAT_DB),
         },
         200,
         cors
@@ -407,6 +500,7 @@ async function purgeUnreferencedMedia(db, env, paths) {
         const expiredMediaRes = await db.prepare("SELECT DISTINCT media_object_path FROM relay WHERE expires_at < ? AND media_object_path != ''").bind(now).all();
         const expiredMediaPaths = (expiredMediaRes.results || []).map((r) => r.media_object_path);
         const stmts = [db.prepare('DELETE FROM relay WHERE expires_at < ?').bind(now)];
+        const pushRecipients = new Set();
         for (const e of items) {
           const id = String(e.id || '').trim();
           const logicalId = String(e.logicalId || '').trim();
@@ -436,13 +530,21 @@ async function purgeUnreferencedMedia(db, env, paths) {
                ON CONFLICT(id) DO NOTHING`
             ).bind(id, logicalId, callerUid, recipientUid, targetDeviceId, isSelfSync, type, senderPubKey, ciphertext, mediaObjectPath, createdAt, expiresAt)
           );
+          if (!isSelfSync && recipientUid !== callerUid) {
+            pushRecipients.add(recipientUid);
+          }
         }
         if (stmts.length === 1) {
           return jsonResp({ error: 'No valid relay envelopes' }, 400, cors);
         }
         await db.batch(stmts);
         if (expiredMediaPaths.length > 0) await purgeUnreferencedMedia(db, env, expiredMediaPaths);
-        return jsonResp({ ok: true, queued: stmts.length - 1 }, 200, cors);
+        if (pushRecipients.size > 0 && ctx && typeof ctx.waitUntil === 'function') {
+          for (const rUid of pushRecipients) {
+            ctx.waitUntil(sendFcmWakePush(db, rUid, env));
+          }
+        }
+        return jsonResp({ ok: true, queued: stmts.length - 1, pushQueued: pushRecipients.size }, 200, cors);
       }
 
       // GET /api/relay/pull?deviceId=<id>
@@ -850,6 +952,54 @@ async function purgeUnreferencedMedia(db, env, paths) {
           200,
           cors
         );
+      }
+
+      // GET /api/app-update (zero-Firestore remote release metadata)
+      if (url.pathname === '/api/app-update' && request.method === 'GET') {
+        const metaRow = await db.prepare("SELECT value FROM meta WHERE key = 'app_update'").first();
+        if (metaRow?.value) {
+          try {
+            const parsed = JSON.parse(metaRow.value);
+            return jsonResp({ ok: true, update: parsed }, 200, cors);
+          } catch {
+            // fall through to env vars
+          }
+        }
+        const envCode = Number(env.LATEST_VERSION_CODE || 0);
+        const envUrl = String(env.LATEST_APK_URL || '').trim();
+        if (envCode > 0 && envUrl.startsWith('https://')) {
+          return jsonResp(
+            {
+              ok: true,
+              update: {
+                latestVersionCode: envCode,
+                latestVersionName: String(env.LATEST_VERSION_NAME || `v${envCode}`),
+                apkUrl: envUrl,
+                releaseNotes: String(env.LATEST_RELEASE_NOTES || 'A new version of the app is available.'),
+                forceUpdate: String(env.FORCE_UPDATE || 'false') === 'true',
+              },
+            },
+            200,
+            cors
+          );
+        }
+        return jsonResp({ ok: true, update: null }, 200, cors);
+      }
+
+      // POST /api/push/register (store device FCM token in D1 — zero Firestore dependency!)
+      if (url.pathname === '/api/push/register' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return jsonResp({ error: 'Invalid JSON' }, 400, cors); }
+        const fcmToken = String(body.fcmToken || '').trim();
+        if (fcmToken.length < 20 || fcmToken.length > 4096) {
+          return jsonResp({ error: 'Invalid fcmToken' }, 400, cors);
+        }
+        await db.prepare(
+          `INSERT INTO push_tokens (uid, fcm_token, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(uid) DO UPDATE SET fcm_token = excluded.fcm_token, updated_at = excluded.updated_at`
+        ).bind(callerUid, fcmToken, now).run();
+        return jsonResp({ ok: true, fcmPushReady: Boolean(env.FIREBASE_SERVICE_ACCOUNT_JSON) }, 200, cors);
       }
 
       return jsonResp({ error: 'Unknown API route' }, 404, cors);

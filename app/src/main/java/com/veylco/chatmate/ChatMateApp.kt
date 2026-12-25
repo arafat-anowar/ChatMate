@@ -1,6 +1,11 @@
 package com.veylco.chatmate
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.PowerManager
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -63,12 +68,25 @@ class ChatMateApp : Application(), DefaultLifecycleObserver {
         }
         updateManager = AppUpdateManager(this)
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+
+        // Lock immediately whenever the screen turns off; keep unlocked while screen stays on
+        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        registerReceiver(object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                    lockManager.onScreenOff(isLoggedIn = repository.isLoggedIn())
+                }
+            }
+        }, screenOffFilter)
     }
 
     override fun onStop(owner: LifecycleOwner) {
-        // Lock the app and clear decrypted memory/cache when returning to background
-        // (unless the app itself launched the camera, picker, or permission dialog).
-        lockManager.onAppBackgrounded(isLoggedIn = repository.isLoggedIn())
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isScreenOn = powerManager?.isInteractive ?: true
+        lockManager.onAppBackgrounded(
+            isLoggedIn = repository.isLoggedIn(),
+            isScreenOn = isScreenOn
+        )
         if (repository.isLoggedIn()) {
             repository.markAppForeground(false)
             repository.setPresence(online = false, typing = false)

@@ -506,6 +506,23 @@ fun SettingsScreen(
                     } else {
                         "No auto-backup created yet"
                     }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (securitySettings.autoBackupEnabled) Color(0xFF3DDC84) else ChatMateColors.TextHint)
+                        )
+                        Text(
+                            text = if (securitySettings.autoBackupEnabled) "Auto Backup Active · Every 24h" else "Auto Backup Off",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (securitySettings.autoBackupEnabled) Color(0xFF3DDC84) else ChatMateColors.TextHint
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = lastText,
                         style = MaterialTheme.typography.bodyMedium,
@@ -549,6 +566,14 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Restore", color = ChatMateColors.TextPrimary)
                         }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextButton(
+                        onClick = { showBackupDialog = true },
+                        enabled = !uiState.isBusy,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Back up now", color = ChatMateColors.AccentBright)
                     }
                 }
             }

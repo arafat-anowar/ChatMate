@@ -263,8 +263,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
 
   useEffect(() => {
-    applyWaTheme(waPrefs.theme);
-    saveWaPrefs(waPrefs);
+    applyWaTheme('dark');
+    saveWaPrefs({ ...waPrefs, theme: 'dark' });
   }, [waPrefs]);
 
   const updateWaPrefs = (patch: Partial<WaPrefs>) => {
@@ -354,6 +354,46 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const visibleMessages = filteredMessages.slice(Math.max(0, filteredMessages.length - visibleCount));
   const hasOlder = filteredMessages.length > visibleCount;
   const lastMsg = activeMessages.length > 0 ? activeMessages[activeMessages.length - 1] : null;
+
+  // Contentless browser desktop notification + subtle chime when tab is hidden on incoming message
+  const lastNotifiedMsgIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!lastMsg) return;
+    if (lastNotifiedMsgIdRef.current === null) {
+      lastNotifiedMsgIdRef.current = lastMsg.id;
+      return;
+    }
+    if (lastMsg.id === lastNotifiedMsgIdRef.current) return;
+    lastNotifiedMsgIdRef.current = lastMsg.id;
+    if (lastMsg.senderUid === myUid || lastMsg.isDeleted) return;
+    if (!document.hidden) return;
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(660, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.09);
+        gain.gain.setValueAtTime(0.06, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.22);
+      }
+    } catch {
+      // ignore audio autoplay block
+    }
+    try {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        new Notification('Screen Recorder', { body: 'New message' });
+      }
+    } catch {
+      // ignore notification error
+    }
+  }, [lastMsg, myUid]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -831,16 +871,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
               {statusText}
             </div>
           </div>
-
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Toggle light/dark theme"
-            title={waPrefs.theme === 'dark' ? 'Switch to Light mode' : 'Switch to Dark mode'}
-            onClick={() => updateWaPrefs({ theme: waPrefs.theme === 'dark' ? 'light' : 'dark' })}
-          >
-            {waPrefs.theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
-          </button>
 
           <button
             type="button"

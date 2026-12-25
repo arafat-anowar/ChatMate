@@ -33,16 +33,33 @@ class AppLockManager(
         suppressNextLock.set(false)
     }
 
-    fun onAppBackgrounded(isLoggedIn: Boolean) {
+    /**
+     * Called when the app moves to background.
+     * Per user preference: while the screen stays ON, stay unlocked until either
+     * the screen turns OFF (ACTION_SCREEN_OFF) or the app process is closed & reopened.
+     */
+    fun onAppBackgrounded(isLoggedIn: Boolean, isScreenOn: Boolean = true) {
         if (!isLoggedIn) return
         if (suppressNextLock.getAndSet(false)) {
             return
         }
-        if (!securityPreferences.current.isAnyLockEnabled) {
-            mediaStore.clearDecryptedCache()
-            return
+        if (!isScreenOn) {
+            if (securityPreferences.current.isAnyLockEnabled) {
+                lock()
+            } else {
+                mediaStore.clearDecryptedCache()
+            }
         }
-        lock()
+    }
+
+    /** Called immediately on ACTION_SCREEN_OFF so next unlock always asks for PIN/biometric. */
+    fun onScreenOff(isLoggedIn: Boolean) {
+        if (!isLoggedIn) return
+        if (securityPreferences.current.isAnyLockEnabled) {
+            lock()
+        } else {
+            mediaStore.clearDecryptedCache()
+        }
     }
 
     fun lockIfEnabled() {

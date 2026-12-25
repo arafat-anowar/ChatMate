@@ -21,7 +21,16 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -62,6 +71,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
@@ -95,6 +105,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -230,6 +244,8 @@ fun ChatScreen(
         context.getSharedPreferences("chatmate_wa_prefs", android.content.Context.MODE_PRIVATE)
     }
     var wallpaperPreset by remember { mutableStateOf(waPrefs.getString("wallpaper_preset", "default") ?: "default") }
+    var doodleEnabled by remember { mutableStateOf(waPrefs.getBoolean("doodle_enabled", true)) }
+    var wallpaperDim by remember { mutableStateOf(waPrefs.getFloat("wallpaper_dim", 0f)) }
     val editedTexts = remember {
         mutableStateMapOf<String, String>().apply {
             runCatching {
@@ -322,16 +338,30 @@ fun ChatScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(wallpaperBrush)
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0x224B48D6), Color.Transparent),
+                    center = Offset(920f, 80f),
+                    radius = 900f
+                )
+            )
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0x184B48D6), Color.Transparent),
+                    center = Offset(140f, 2100f),
+                    radius = 780f
+                )
+            )
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
     ) {
-        // WhatsApp Header matching Web UI
+        // Glassmorphic Header matching Web ChatView UI
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(ChatMateColors.SurfaceGlass)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val partnerAvatarBitmap = remember(partnerPresence.photoBase64) {
@@ -342,15 +372,13 @@ fun ChatScreen(
                     }.getOrNull()
                 }
             }
-            Box(modifier = Modifier.size(46.dp)) {
+            Box(modifier = Modifier.size(42.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(46.dp)
+                        .size(42.dp)
                         .clip(CircleShape)
                         .background(ChatMateColors.AccentGradient)
-                        .border(1.5.dp, ChatMateColors.AccentBright.copy(alpha = 0.45f), CircleShape)
-                        .padding(2.dp)
-                        .clip(CircleShape)
+                        .border(1.dp, ChatMateColors.BorderSubtle, CircleShape)
                         .clickable { onOpenMediaGallery() },
                     contentAlignment = Alignment.Center
                 ) {
@@ -366,7 +394,7 @@ fun ChatScreen(
                             text = partnerName.take(1).uppercase(Locale.getDefault()),
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp
+                            fontSize = 17.sp
                         )
                     }
                 }
@@ -491,7 +519,7 @@ fun ChatScreen(
             }
         }
 
-        HorizontalDivider(color = ChatMateColors.ReceivedBubble, thickness = 1.dp)
+        HorizontalDivider(color = ChatMateColors.BorderSubtle, thickness = 1.dp)
 
         if (searchOpen) {
             Row(
@@ -720,6 +748,18 @@ fun ChatScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            // Exact Web WhatsApp-style tiled doodle wallpaper overlay + optional dim layer
+            if (doodleEnabled) {
+                DoodleWallpaperBackground(modifier = Modifier.fillMaxSize())
+            }
+            if (wallpaperDim > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = wallpaperDim.coerceIn(0f, 0.7f)))
+                )
+            }
+
             // Only show full-screen spinner when list is completely empty on first open.
             // Never replace visible messages during send/status/sync Paging invalidations.
             val isInitialLoading = messages.itemCount == 0 && messages.loadState.refresh is LoadState.Loading
@@ -833,15 +873,23 @@ fun ChatScreen(
                                             .padding(vertical = 12.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Text(
-                                            text = formatDateSeparator(msg.timestamp),
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                letterSpacing = 0.5.sp
-                                            ),
-                                            color = Color(0xFF8E929B)
-                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(Color(0xFF1A1A21).copy(alpha = 0.92f))
+                                                .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(999.dp))
+                                                .padding(horizontal = 13.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = formatDateSeparator(msg.timestamp),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    letterSpacing = 0.2.sp
+                                                ),
+                                                color = Color(0xFFA0A4B0)
+                                            )
+                                        }
                                     }
                                 }
                                 MessageBubbleRow(
@@ -918,6 +966,41 @@ fun ChatScreen(
                             item(key = "loading_older") {
                                 ChatSkeletonOlderRow()
                             }
+                        }
+                    }
+
+                    // Floating scroll-to-bottom pill
+                    val showScrollToBottom by remember {
+                        androidx.compose.runtime.derivedStateOf {
+                            listState.firstVisibleItemIndex > 2
+                        }
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showScrollToBottom,
+                        enter = fadeIn(tween(150)) + scaleIn(tween(150)),
+                        exit = fadeOut(tween(150)) + scaleOut(tween(150)),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 14.dp, bottom = 14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .shadow(8.dp, CircleShape, ambientColor = Color.Black, spotColor = ChatMateColors.Accent)
+                                .clip(CircleShape)
+                                .background(Color(0xFF1A1A24))
+                                .border(1.dp, ChatMateColors.AccentBright.copy(alpha = 0.45f), CircleShape)
+                                .clickable {
+                                    coroutineScope.launch { listState.animateScrollToItem(0) }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "Scroll to bottom",
+                                tint = ChatMateColors.AccentBright,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
                     }
                 }
@@ -1315,14 +1398,14 @@ fun ChatScreen(
         )
     }
 
-    // Wallpaper picker dialog
+    // Wallpaper picker dialog (presets + doodle toggle + dim slider)
     if (showWallpaperDialog) {
         val presets = listOf(
-            "default" to "Default",
+            "default" to "AMOLED Black",
+            "midnight" to "Midnight Purple",
             "teal" to "Deep Teal",
-            "midnight" to "Midnight",
-            "warm" to "Warm Sand",
-            "ocean" to "Ocean"
+            "ocean" to "Ocean Night",
+            "warm" to "Warm Dark"
         )
         AlertDialog(
             onDismissRequest = { showWallpaperDialog = false },
@@ -1340,20 +1423,52 @@ fun ChatScreen(
                                 .clickable {
                                     wallpaperPreset = id
                                     waPrefs.edit().putString("wallpaper_preset", id).apply()
-                                    showWallpaperDialog = false
                                 }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(label, color = ChatMateColors.TextPrimary, modifier = Modifier.weight(1f))
-                            if (selected) Icon(Icons.Filled.Check, null, tint = ChatMateColors.Accent, modifier = Modifier.size(18.dp))
+                            if (selected) Icon(Icons.Filled.Check, null, tint = ChatMateColors.AccentBright, modifier = Modifier.size(18.dp))
                         }
                     }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Doodle pattern", color = ChatMateColors.TextSecondary, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = doodleEnabled,
+                            onCheckedChange = {
+                                doodleEnabled = it
+                                waPrefs.edit().putBoolean("doodle_enabled", it).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedTrackColor = ChatMateColors.Accent)
+                        )
+                    }
+                    Text(
+                        text = "Dimness (${(wallpaperDim * 100).toInt()}%)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ChatMateColors.TextHint
+                    )
+                    Slider(
+                        value = wallpaperDim,
+                        onValueChange = {
+                            wallpaperDim = it
+                            waPrefs.edit().putFloat("wallpaper_dim", it).apply()
+                        },
+                        valueRange = 0f..0.65f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = ChatMateColors.AccentBright,
+                            activeTrackColor = ChatMateColors.Accent
+                        )
+                    )
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showWallpaperDialog = false }) {
-                    Text("Close", color = ChatMateColors.Accent)
+                    Text("Done", color = ChatMateColors.AccentBright)
                 }
             }
         )
@@ -1638,44 +1753,6 @@ private fun MessageBubbleRow(
             horizontalArrangement = arrangement,
             verticalAlignment = Alignment.Bottom
         ) {
-            if (!message.isMine) {
-                if (!sameAsNewer) {
-                    val miniAvatar = remember(partnerPhotoBase64) {
-                        partnerPhotoBase64?.let { b64 ->
-                            runCatching {
-                                val bytes = Base64.decode(b64, Base64.NO_WRAP)
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                            }.getOrNull()
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .padding(end = 8.dp, bottom = 18.dp)
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFF2B2D35)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (miniAvatar != null) {
-                            Image(
-                                bitmap = miniAvatar,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.FavoriteBorder,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(13.dp)
-                            )
-                        }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(34.dp))
-                }
-            }
             Column(horizontalAlignment = if (message.isMine) Alignment.End else Alignment.Start) {
                 // Quoted reply preview inside bubble (tap to jump to original message)
                 message.replyTo?.let { replyRef ->
@@ -1739,7 +1816,17 @@ private fun MessageBubbleRow(
                             MessageType.TEXT -> {
                                 Box(
                                     modifier = Modifier
-                                        .widthIn(max = 270.dp)
+                                        .widthIn(max = 285.dp)
+                                        .then(
+                                            if (message.isMine) {
+                                                Modifier.shadow(
+                                                    elevation = 10.dp,
+                                                    shape = bubbleShape,
+                                                    ambientColor = Color(0x554B48D6),
+                                                    spotColor = Color(0x664B48D6)
+                                                )
+                                            } else Modifier
+                                        )
                                         .clip(bubbleShape)
                                         .then(
                                             if (message.isMine) {
@@ -1757,13 +1844,79 @@ private fun MessageBubbleRow(
                                             },
                                             onLongClick = onLongPressMine
                                         )
-                                        .padding(horizontal = 16.dp, vertical = 11.dp)
+                                        .padding(start = 13.dp, end = 10.dp, top = 7.dp, bottom = 6.dp)
                                 ) {
-                                    Text(
-                                        text = editedText ?: message.text,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = if (message.isMine) ChatMateColors.SentText else ChatMateColors.TextPrimary
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.Bottom,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = editedText ?: message.text,
+                                            style = MaterialTheme.typography.bodyLarge.copy(
+                                                fontSize = 14.5.sp,
+                                                lineHeight = 20.sp
+                                            ),
+                                            color = if (message.isMine) ChatMateColors.SentText else ChatMateColors.TextPrimary,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            modifier = Modifier.padding(bottom = 1.dp)
+                                        ) {
+                                            if (editedText != null) {
+                                                Text(
+                                                    text = "Edited",
+                                                    fontSize = 10.sp,
+                                                    color = if (message.isMine) Color.White.copy(alpha = 0.72f) else ChatMateColors.TextHint
+                                                )
+                                            }
+                                            Text(
+                                                text = formatTime(message.timestamp),
+                                                fontSize = 10.5.sp,
+                                                color = if (message.isMine) Color.White.copy(alpha = 0.76f) else ChatMateColors.TextHint
+                                            )
+                                            if (message.isMine && !message.isDeleted) {
+                                                when (message.status) {
+                                                    MessageStatus.PENDING, MessageStatus.UPLOADING -> Icon(
+                                                        Icons.Filled.Schedule,
+                                                        contentDescription = "Pending",
+                                                        tint = Color.White.copy(alpha = 0.72f),
+                                                        modifier = Modifier
+                                                            .size(12.dp)
+                                                            .clickable(onClick = onRetryClick)
+                                                    )
+                                                    MessageStatus.SENT -> Icon(
+                                                        Icons.Filled.Check,
+                                                        contentDescription = "Sent",
+                                                        tint = Color.White.copy(alpha = 0.80f),
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    MessageStatus.DELIVERED -> Icon(
+                                                        Icons.Filled.DoneAll,
+                                                        contentDescription = "Delivered",
+                                                        tint = Color.White.copy(alpha = 0.80f),
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    MessageStatus.SEEN -> Icon(
+                                                        Icons.Filled.DoneAll,
+                                                        contentDescription = "Seen",
+                                                        tint = ChatMateColors.TickBlue,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    MessageStatus.FAILED -> Icon(
+                                                        Icons.Filled.ErrorOutline,
+                                                        contentDescription = "Failed — tap to retry",
+                                                        tint = Color(0xFFFFB4B4),
+                                                        modifier = Modifier
+                                                            .size(13.dp)
+                                                            .clickable(onClick = onRetryClick)
+                                                    )
+                                                    MessageStatus.DELETED -> Unit
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -1986,8 +2139,8 @@ private fun MessageBubbleRow(
                     }
                 }
 
-                // Timestamp + status row
-                if (!sameAsNewer || message.status == MessageStatus.FAILED || message.status == MessageStatus.PENDING) {
+                // Timestamp + status row (TEXT messages show inline inside bubble unless FAILED)
+                if ((message.type != MessageType.TEXT && (!sameAsNewer || message.status == MessageStatus.FAILED || message.status == MessageStatus.PENDING)) || message.status == MessageStatus.FAILED) {
                     Row(
                         modifier = Modifier.padding(top = if (!reaction.isNullOrBlank()) 0.dp else 3.dp, start = 4.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2185,7 +2338,20 @@ private fun VoiceBubble(
     onDecryptVoiceFile: (ChatMessage) -> File?,
     onLongPressMine: () -> Unit
 ) {
-    val barHeights = remember { listOf(12, 24, 34, 18, 42, 28, 20, 14) }
+    val barHeights = remember(message.id) {
+        val seed = message.id.hashCode()
+        List(16) { idx ->
+            val h = ((kotlin.math.abs(seed * 31 + idx * 17) % 24) + 8)
+            h
+        }
+    }
+    val waveTransition = rememberInfiniteTransition(label = "voice_wave")
+    val wavePhase by waveTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 16f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "wave_phase"
+    )
     var isPlaying by remember { mutableStateOf(false) }
     var speed by remember { mutableStateOf(1f) }
     var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
@@ -2250,16 +2416,24 @@ private fun VoiceBubble(
         Spacer(modifier = Modifier.width(6.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.5.dp),
             modifier = Modifier.weight(1f)
         ) {
-            barHeights.forEach { h ->
+            barHeights.forEachIndexed { idx, h ->
+                val pulse = if (isPlaying) {
+                    val d = kotlin.math.abs(wavePhase - idx).coerceAtMost(4f)
+                    (1f - d * 0.14f).coerceIn(0.45f, 1.15f)
+                } else 1f
                 Box(
                     modifier = Modifier
-                        .width(4.dp)
-                        .height(h.dp)
+                        .width(2.5.dp)
+                        .height((h * pulse).coerceIn(6f, 34f).dp)
                         .clip(RoundedCornerShape(2.dp))
-                        .background(ChatMateColors.TextPrimary.copy(alpha = if (isPlaying) 1f else 0.85f))
+                        .background(
+                            ChatMateColors.TextPrimary.copy(
+                                alpha = if (isPlaying) (if (idx <= wavePhase) 1f else 0.45f) else 0.78f
+                            )
+                        )
                 )
             }
         }
@@ -2659,6 +2833,86 @@ private fun TypingIndicatorBubble(partnerPhotoBase64: String?) {
                         .clip(CircleShape)
                         .background(ChatMateColors.TextPrimary.copy(alpha = alpha))
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Renders the exact same subtle WhatsApp-style tiled doodle wallpaper as the Web UI
+ * (pin/heart, smiley, camera, paper plane, star) at crisp vector sharpness.
+ */
+@Composable
+private fun DoodleWallpaperBackground(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val tileSize = 132.dp.toPx()
+        val s = tileSize / 120f
+        val stroke = Stroke(width = 1.4f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val color = Color(0xFF8696A0).copy(alpha = 0.065f)
+
+        val pinPath = Path().apply {
+            moveTo(16f * s, 24f * s)
+            cubicTo(16f * s, 19f * s, 20f * s, 15f * s, 25f * s, 15f * s)
+            cubicTo(30f * s, 15f * s, 34f * s, 19f * s, 34f * s, 24f * s)
+            cubicTo(34f * s, 28f * s, 30f * s, 32f * s, 25f * s, 36f * s)
+            cubicTo(20f * s, 32f * s, 16f * s, 28f * s, 16f * s, 24f * s)
+            close()
+        }
+        val smilePath = Path().apply {
+            moveTo(82f * s, 27f * s)
+            quadraticTo(86f * s, 30f * s, 90f * s, 27f * s)
+        }
+        val camTopPath = Path().apply {
+            moveTo(22f * s, 74f * s)
+            lineTo(25f * s, 70f * s)
+            lineTo(35f * s, 70f * s)
+            lineTo(38f * s, 74f * s)
+        }
+        val planePath = Path().apply {
+            moveTo(78f * s, 76f * s)
+            lineTo(96f * s, 84f * s)
+            lineTo(78f * s, 92f * s)
+            lineTo(82f * s, 84f * s)
+            close()
+        }
+        val starPath = Path().apply {
+            moveTo(56f * s, 50f * s)
+            lineTo(59f * s, 56f * s)
+            lineTo(65f * s, 57f * s)
+            lineTo(61f * s, 61f * s)
+            lineTo(62f * s, 67f * s)
+            lineTo(56f * s, 64f * s)
+            lineTo(50f * s, 67f * s)
+            lineTo(51f * s, 61f * s)
+            lineTo(47f * s, 57f * s)
+            lineTo(53f * s, 56f * s)
+            close()
+        }
+
+        val cols = (size.width / tileSize).toInt() + 1
+        val rows = (size.height / tileSize).toInt() + 1
+        for (r in 0..rows) {
+            for (c in 0..cols) {
+                val ox = c * tileSize
+                val oy = r * tileSize
+                withTransform({ translate(left = ox, top = oy) }) {
+                    drawPath(pinPath, color, style = stroke)
+                    drawCircle(color, radius = 9f * s, center = Offset(86f * s, 24f * s), style = stroke)
+                    drawCircle(color, radius = 0.9f * s, center = Offset(82.5f * s, 22f * s))
+                    drawCircle(color, radius = 0.9f * s, center = Offset(89.5f * s, 22f * s))
+                    drawPath(smilePath, color, style = stroke)
+                    drawRoundRect(
+                        color = color,
+                        topLeft = Offset(18f * s, 74f * s),
+                        size = Size(24f * s, 18f * s),
+                        cornerRadius = CornerRadius(4f * s, 4f * s),
+                        style = stroke
+                    )
+                    drawPath(camTopPath, color, style = stroke)
+                    drawCircle(color, radius = 4f * s, center = Offset(30f * s, 83f * s), style = stroke)
+                    drawPath(planePath, color, style = stroke)
+                    drawPath(starPath, color, style = stroke)
+                }
             }
         }
     }

@@ -32,7 +32,7 @@ object ChatMateColors {
     val BackgroundElevated: Color = Color(0xFF0A0A0D)
     val Surface: Color = Color(0xFF121216)
     val SurfaceHover: Color = Color(0xFF1A1A21)
-    val SurfaceGlass: Color = Color(0xE00C0C12)
+    val SurfaceGlass: Color = Color(0xC70C0C10)
     val ReceivedBubble: Color = Color(0xFF222228)
     val SentBubble: Color = Color(0xFF524FE2)
     val SentText: Color = Color(0xFFF5F5F7)

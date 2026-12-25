@@ -788,30 +788,34 @@ class ChatRepository(
         prefs.edit().putString(KEY_MY_PUBKEY, myPubKey).apply()
 
         val token = runCatching { Firebase.messaging.token.await() }.getOrNull()
-        val data = buildMap<String, Any> {
-            put("publicKey", myPubKey)
-            put("ecdhPublicKey", ecdhBridge.publicKeySpkiBase64)
-            put("online", true)
-            put("lastSeen", System.currentTimeMillis())
-            put("typing", false)
-            put("updatedAt", System.currentTimeMillis())
-            if (_myProfile.value.displayName.isNotBlank()) {
-                put("displayName", _myProfile.value.displayName)
-            }
-            if (!token.isNullOrBlank()) put("fcmToken", token)
+        if (!token.isNullOrBlank()) {
+            runCatching { updateFcmToken(token) }
         }
-        runCatching { db.collection("users").document(uid).set(data, SetOptions.merge()).await() }
-        autoPruneOwnWebDevices(uid)
-        // Fetch own profile fields from Firestore (in case user updated name/photo on reinstall)
-        runCatching {
-            val snap = db.collection("users").document(uid).get().await()
-            quotaTracker.recordReads(1)
-            val remoteName = snap.getString("displayName")?.takeIf { it.isNotBlank() }
-            val remotePhoto = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
-            if (remoteName != null) prefs.edit().putString(KEY_MY_NAME, remoteName).apply()
-            if (remotePhoto != null) prefs.edit().putString(KEY_MY_PHOTO, remotePhoto).apply()
-            cachedOwnWebDevices = extractActiveWebDevices(snap.get("webDevices") as? Map<*, *>)
-            _myProfile.value = loadCachedMyProfile()
+        if (!AppConfig.isR2Configured) {
+            val data = buildMap<String, Any> {
+                put("publicKey", myPubKey)
+                put("ecdhPublicKey", ecdhBridge.publicKeySpkiBase64)
+                put("online", true)
+                put("lastSeen", System.currentTimeMillis())
+                put("typing", false)
+                put("updatedAt", System.currentTimeMillis())
+                if (_myProfile.value.displayName.isNotBlank()) {
+                    put("displayName", _myProfile.value.displayName)
+                }
+                if (!token.isNullOrBlank()) put("fcmToken", token)
+            }
+            runCatching { db.collection("users").document(uid).set(data, SetOptions.merge()).await() }
+            autoPruneOwnWebDevices(uid)
+            runCatching {
+                val snap = db.collection("users").document(uid).get().await()
+                quotaTracker.recordReads(1)
+                val remoteName = snap.getString("displayName")?.takeIf { it.isNotBlank() }
+                val remotePhoto = snap.getString("photoBase64")?.takeIf { it.isNotBlank() }
+                if (remoteName != null) prefs.edit().putString(KEY_MY_NAME, remoteName).apply()
+                if (remotePhoto != null) prefs.edit().putString(KEY_MY_PHOTO, remotePhoto).apply()
+                cachedOwnWebDevices = extractActiveWebDevices(snap.get("webDevices") as? Map<*, *>)
+                _myProfile.value = loadCachedMyProfile()
+            }
         }
         startListeners(uid)
         expireAndRetryPending()
@@ -819,13 +823,20 @@ class ChatRepository(
 
     suspend fun updateFcmToken(token: String) {
         val uid = _currentUid.value ?: return
+        val idToken = runCatching { auth?.currentUser?.getIdToken(false)?.await()?.token }.getOrNull()
+        // Primary: store FCM token in Cloudflare D1 (zero Firestore dependency for background pushes!)
+        if (idToken != null && AppConfig.isR2Configured) {
+            cfChatClient.registerPushToken(token, idToken).onFailure {
+                Log.w(TAG, "CF push token register failed: ${it.javaClass.simpleName}")
+            }
+        }
         val db = firestore ?: return
         runCatching {
             db.collection("users").document(uid)
                 .set(mapOf("fcmToken" to token, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
                 .await()
         }.onFailure {
-            Log.w(TAG, "Failed to update FCM token: ${it.javaClass.simpleName}")
+            Log.w(TAG, "Failed to update Firestore FCM token: ${it.javaClass.simpleName}")
         }
     }
 
@@ -2022,12 +2033,7 @@ class ChatRepository(
                 _lastSendError.value = null
                 messageDao.updateStatus(entity.id, MessageStatus.SENT.name, 1f)
                 noteUserActivity()
-                // Fire FCM push asynchronously so single-tick appears immediately!
-                scope.launch {
-                    pushClient.notifyNewMessage(token, partnerUid).onFailure { err ->
-                        Log.w(TAG, err.message ?: "Push trigger failed")
-                    }
-                }
+                // Cloudflare Worker dispatches high-priority FCM push automatically inside ctx.waitUntil()!
             } else {
                 val errMsg = sendRes.exceptionOrNull()?.message ?: "Relay send failed"
                 _lastSendError.value = "Relay send failed: $errMsg"
