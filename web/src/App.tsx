@@ -1029,18 +1029,64 @@ export const App: React.FC = () => {
     overrideKey?: string
   ): Promise<number> => {
     const activeKey = overrideKey || historyKey;
+    const pUid = uid ? partnerUidFor(uid) : null;
     if (!uid || !db || !activeKey || isDemoMode) {
       throw new Error('Enable Cloud History Sync passphrase first.');
     }
+    const allowedSenders = new Set([uid, pUid].filter(Boolean) as string[]);
     const items = list.filter((m) => !m.isDeleted);
     const total = items.length;
     const CHUNK = 400;
-    let uploaded = 0;
+    const MAX_CT_LEN = 850_000;
+    const UPLOADED_KEY = `chatmate_history_uploaded_ids_${uid}`;
 
-    for (let i = 0; i < total; i += CHUNK) {
-      const slice = items.slice(i, i + CHUNK);
+    const uploadedSet = new Set<string>();
+    try {
+      const raw = localStorage.getItem(UPLOADED_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) for (const id of arr) if (typeof id === 'string') uploadedSet.add(id);
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+    const persistUploadedSet = () => {
+      try {
+        localStorage.setItem(UPLOADED_KEY, JSON.stringify(Array.from(uploadedSet)));
+      } catch {
+        // Ignore storage quota overflow on massive histories
+      }
+    };
+
+    let processed = 0;
+    let newlyUploaded = 0;
+    let skipped = 0;
+    const pending: StoredMessage[] = [];
+    for (const m of items) {
+      if (uploadedSet.has(m.id)) {
+        processed++;
+      } else {
+        pending.push(m);
+      }
+    }
+    if (processed > 0) {
+      onProgress?.(processed, total);
+    }
+
+    for (let i = 0; i < pending.length; i += CHUNK) {
+      const slice = pending.slice(i, i + CHUNK);
       const batch = writeBatch(db);
+      const batchIds: string[] = [];
+      let maxCtLen = 0;
+      let badSenderCount = 0;
+
       for (const m of slice) {
+        if (!allowedSenders.has(m.senderUid) || !m.id || m.id.includes('/')) {
+          badSenderCount++;
+          skipped++;
+          processed++;
+          continue;
+        }
         const payloadObj: Record<string, unknown> = { t: m.type };
         if (m.text) payloadObj.body = m.text;
         if (m.fileName) payloadObj.fn = m.fileName;
@@ -1049,6 +1095,13 @@ export const App: React.FC = () => {
         if (m.durationMs) payloadObj.dur = m.durationMs;
         if (m.replyTo) payloadObj.rt = m.replyTo;
         const ct = await encryptHistoryPayload(JSON.stringify(payloadObj), m.id, activeKey);
+        if (ct.length > maxCtLen) maxCtLen = ct.length;
+        if (ct.length >= MAX_CT_LEN) {
+          // Skip oversized single message so it never poisons the entire 400-doc batch
+          skipped++;
+          processed++;
+          continue;
+        }
         batch.set(doc(db, 'history', m.id), {
           id: m.id,
           senderUid: m.senderUid,
@@ -1058,13 +1111,29 @@ export const App: React.FC = () => {
           isDeleted: false,
           ciphertext: ct,
         });
+        batchIds.push(m.id);
       }
-      await batch.commit();
-      recordFirestoreWrites(slice.length);
-      uploaded += slice.length;
-      onProgress?.(uploaded, total);
+
+      if (batchIds.length > 0) {
+        try {
+          await batch.commit();
+        } catch (err) {
+          persistUploadedSet();
+          const code = (err as { code?: string })?.code || 'unknown';
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `Stopped at ${processed}/${total} (${code}): ${msg} [batch=${batchIds.length}, maxCt=${maxCtLen}B, skipped=${badSenderCount}]`
+          );
+        }
+        recordFirestoreWrites(batchIds.length);
+        for (const id of batchIds) uploadedSet.add(id);
+        persistUploadedSet();
+        newlyUploaded += batchIds.length;
+        processed += batchIds.length;
+      }
+      onProgress?.(processed, total);
     }
-    return uploaded;
+    return newlyUploaded;
   }, [uid, historyKey, isDemoMode]);
 
   const enableHistorySyncWithPassphrase = useCallback(async (passphrase: string) => {
@@ -1858,6 +1927,9 @@ export const App: React.FC = () => {
         onWipeLocalChats={async () => {
           await clearAllMessages().catch(() => undefined);
           resetLastHistorySyncMs();
+          if (uid) {
+            try { localStorage.removeItem(`chatmate_history_uploaded_ids_${uid}`); } catch { /* ignore */ }
+          }
           setMessages([]);
           showStatus('Local browser chat cache wiped.');
         }}
