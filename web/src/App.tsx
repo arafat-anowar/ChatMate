@@ -8,7 +8,7 @@ import {
   updatePassword,
   verifyBeforeUpdateEmail,
 } from 'firebase/auth';
-import { collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, query, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { auth, db } from './lib/firebase';
 import { isAllowedUser, isUidAllowlistConfigured, myFallbackNameFor, partnerNameFor, partnerUidFor } from './config';
 import { clearAllMessages, getAllMessages, markMessageDeleted, putMessage, putMessages } from './lib/db';
@@ -28,6 +28,20 @@ import {
 } from './lib/security';
 import { BackupMetadata, MyProfile, PartnerPresence, ReplyReference, StoredMessage, SyncCheckItem, SyncDiagnostics } from './types';
 import { getQuotaSnapshot, recordFirestoreDeletes, recordFirestoreReads, recordFirestoreWrites } from './lib/quota';
+import {
+  HISTORY_CANARY_ID,
+  HISTORY_CANARY_TEXT,
+  clearHistoryKey,
+  decryptHistoryPayload,
+  deriveHistoryKeyBase64,
+  encryptHistoryPayload,
+  getLastHistorySyncMs,
+  getSavedHistoryKeyBase64,
+  resetLastHistorySyncMs,
+  saveHistoryKeyBase64,
+  setLastHistorySyncMs,
+} from './lib/historyCrypto';
+import { convertInstagramBundleToMessages, parseInstagramExportFiles } from './lib/instagramImport';
 import { LoginScreen } from './components/LoginScreen';
 import { LockScreen } from './components/LockScreen';
 import { ChatView } from './components/ChatView';
@@ -62,6 +76,7 @@ export const App: React.FC = () => {
   const [sendError, setSendError] = useState<{ text: string; id: number } | null>(null);
   const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostics | null>(null);
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false);
+  const [historyKey, setHistoryKey] = useState<string | null>(() => getSavedHistoryKeyBase64());
 
   const typingActiveRef = useRef(false);
   const lastTypingSentRef = useRef(0);
@@ -228,13 +243,12 @@ export const App: React.FC = () => {
           } catch (tokenErr) {
             console.error('[ChatMate] Token verification failed:', tokenErr);
             const code = (tokenErr as { code?: string })?.code || '';
-            if (
-              code === 'auth/user-disabled' ||
-              code === 'auth/user-token-expired' ||
-              code === 'auth/invalid-user-token'
-            ) {
+            if (code === 'auth/user-disabled') {
               await firebaseSignOut(firebaseAuth).catch(() => undefined);
               await clearAllMessages().catch(() => undefined);
+            } else if (code === 'auth/user-token-expired' || code === 'auth/invalid-user-token') {
+              // Quick Fix: sign out to require re-auth, but keep local encrypted history intact!
+              await firebaseSignOut(firebaseAuth).catch(() => undefined);
             }
             clearSensitiveSessionState();
             setLoginError(
@@ -877,6 +891,209 @@ export const App: React.FC = () => {
     return { ok: false, reason: `Send failed: ${errText}` };
   }, [uid, partnerPresence]);
 
+  // Option B: Incremental E2EE Cloud History sync listener (history/{messageId})
+  useEffect(() => {
+    if (!uid || !db || !historyKey || isDemoMode) return;
+    const firestoreDb = db;
+    let cancelled = false;
+    const lastSync = getLastHistorySyncMs();
+
+    const historyQuery =
+      lastSync > 0
+        ? query(collection(firestoreDb, 'history'), where('updatedAt', '>', lastSync))
+        : query(collection(firestoreDb, 'history'));
+
+    const unsubHistory = onSnapshot(historyQuery, async (snap) => {
+      const changes = snap.docChanges().filter((c) => c.type === 'added' || c.type === 'modified');
+      if (changes.length === 0 || cancelled) return;
+      recordFirestoreReads(changes.length);
+
+      let maxUpdated = lastSync;
+      const toPut: StoredMessage[] = [];
+      for (const ch of changes) {
+        const docId = ch.doc.id;
+        if (docId === HISTORY_CANARY_ID) continue;
+        const data = ch.doc.data();
+        const updatedAt = Number(data.updatedAt || data.createdAt || 0);
+        if (updatedAt > maxUpdated) maxUpdated = updatedAt;
+
+        const isDeleted = Boolean(data.isDeleted);
+        if (isDeleted) {
+          await markMessageDeleted(docId).catch(() => undefined);
+          toPut.push({
+            id: docId,
+            senderUid: String(data.senderUid || ''),
+            type: (data.type as StoredMessage['type']) || 'TEXT',
+            timestamp: Number(data.createdAt || updatedAt || Date.now()),
+            status: 'DELETED',
+            isDeleted: true,
+            expiresAt: Number(data.createdAt || Date.now()) + 7 * 24 * 60 * 60 * 1000,
+            text: '',
+          });
+          continue;
+        }
+
+        const ct = String(data.ciphertext || '');
+        if (!ct) continue;
+        try {
+          const plainJson = await decryptHistoryPayload(ct, docId, historyKey);
+          const payload = JSON.parse(plainJson) as {
+            t?: string;
+            body?: string;
+            fn?: string;
+            mt?: string;
+            sz?: number;
+            dur?: number;
+            rt?: ReplyReference;
+          };
+          const createdAt = Number(data.createdAt || updatedAt || Date.now());
+          toPut.push({
+            id: docId,
+            senderUid: String(data.senderUid || ''),
+            type: (payload.t as StoredMessage['type']) || 'TEXT',
+            timestamp: createdAt,
+            status: String(data.senderUid || '') === uid ? 'SENT' : 'SEEN',
+            isDeleted: false,
+            expiresAt: createdAt + 7 * 24 * 60 * 60 * 1000,
+            text: payload.body || '',
+            fileName: payload.fn,
+            mimeType: payload.mt,
+            sizeBytes: payload.sz,
+            durationMs: payload.dur,
+            replyTo: payload.rt,
+          });
+        } catch {
+          // Skip doc encrypted with a different passphrase
+        }
+      }
+
+      if (toPut.length > 0 && !cancelled) {
+        await putMessages(toPut).catch(() => undefined);
+        setMessages((prev) => {
+          const map = new Map(prev.map((m) => [m.id, m]));
+          for (const item of toPut) {
+            const existing = map.get(item.id);
+            if (!existing || item.isDeleted) {
+              map.set(item.id, existing?.mediaDataUrl && !item.isDeleted ? { ...item, mediaDataUrl: existing.mediaDataUrl, thumbnailBase64: existing.thumbnailBase64 } : item);
+            }
+          }
+          return Array.from(map.values()).sort((a, b) => a.timestamp - b.timestamp);
+        });
+      }
+      if (maxUpdated > lastSync) setLastHistorySyncMs(maxUpdated);
+    });
+
+    return () => {
+      cancelled = true;
+      unsubHistory();
+    };
+  }, [uid, historyKey, isDemoMode]);
+
+  const writeSingleHistoryDoc = useCallback(async (
+    msg: StoredMessage,
+    payloadJson: string
+  ): Promise<boolean> => {
+    if (!uid || !db || !historyKey || isDemoMode) return false;
+    try {
+      const ct = await encryptHistoryPayload(payloadJson, msg.id, historyKey);
+      await setDoc(doc(db, 'history', msg.id), {
+        id: msg.id,
+        senderUid: msg.senderUid,
+        type: msg.type,
+        createdAt: msg.timestamp,
+        updatedAt: Date.now(),
+        isDeleted: msg.isDeleted,
+        ciphertext: ct,
+      });
+      recordFirestoreWrites(1);
+      return true;
+    } catch (err) {
+      console.warn('[ChatMate] History write failed (check Firestore rules):', err);
+      return false;
+    }
+  }, [uid, historyKey, isDemoMode]);
+
+  const uploadMessagesToHistoryBatch = useCallback(async (
+    list: StoredMessage[],
+    onProgress?: (done: number, total: number) => void,
+    overrideKey?: string
+  ): Promise<number> => {
+    const activeKey = overrideKey || historyKey;
+    if (!uid || !db || !activeKey || isDemoMode) {
+      throw new Error('Enable Cloud History Sync passphrase first.');
+    }
+    const items = list.filter((m) => !m.isDeleted);
+    const total = items.length;
+    const CHUNK = 400;
+    let uploaded = 0;
+
+    for (let i = 0; i < total; i += CHUNK) {
+      const slice = items.slice(i, i + CHUNK);
+      const batch = writeBatch(db);
+      for (const m of slice) {
+        const payloadObj: Record<string, unknown> = { t: m.type };
+        if (m.text) payloadObj.body = m.text;
+        if (m.fileName) payloadObj.fn = m.fileName;
+        if (m.mimeType) payloadObj.mt = m.mimeType;
+        if (m.sizeBytes) payloadObj.sz = m.sizeBytes;
+        if (m.durationMs) payloadObj.dur = m.durationMs;
+        if (m.replyTo) payloadObj.rt = m.replyTo;
+        const ct = await encryptHistoryPayload(JSON.stringify(payloadObj), m.id, activeKey);
+        batch.set(doc(db, 'history', m.id), {
+          id: m.id,
+          senderUid: m.senderUid,
+          type: m.type,
+          createdAt: m.timestamp,
+          updatedAt: Date.now(),
+          isDeleted: false,
+          ciphertext: ct,
+        });
+      }
+      await batch.commit();
+      recordFirestoreWrites(slice.length);
+      uploaded += slice.length;
+      onProgress?.(uploaded, total);
+    }
+    return uploaded;
+  }, [uid, historyKey, isDemoMode]);
+
+  const enableHistorySyncWithPassphrase = useCallback(async (passphrase: string) => {
+    const pUid = uid ? partnerUidFor(uid) : null;
+    if (!uid || !db || !pUid) throw new Error('Sign in first.');
+    const derived = await deriveHistoryKeyBase64(passphrase, uid, pUid);
+    const metaRef = doc(db, 'history', HISTORY_CANARY_ID);
+    const metaSnap = await getDoc(metaRef);
+    recordFirestoreReads(1);
+    if (metaSnap.exists()) {
+      const ct = String(metaSnap.data().ciphertext || '');
+      try {
+        const plain = await decryptHistoryPayload(ct, HISTORY_CANARY_ID, derived);
+        if (plain !== HISTORY_CANARY_TEXT) throw new Error('Mismatch');
+      } catch {
+        throw new Error('Wrong Sync Passphrase — does not match existing cloud history.');
+      }
+    } else {
+      const ct = await encryptHistoryPayload(HISTORY_CANARY_TEXT, HISTORY_CANARY_ID, derived);
+      await setDoc(metaRef, {
+        id: HISTORY_CANARY_ID,
+        senderUid: uid,
+        type: 'META',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        isDeleted: false,
+        ciphertext: ct,
+      });
+      recordFirestoreWrites(1);
+    }
+    saveHistoryKeyBase64(derived);
+    resetLastHistorySyncMs();
+    setHistoryKey(derived);
+    // Quick trigger read to pull existing cloud messages count
+    const snap = await getDocs(collection(db, 'history'));
+    recordFirestoreReads(snap.size);
+    showStatus(`Cloud History Sync enabled! Syncing ${Math.max(0, snap.size - 1)} encrypted message(s)…`);
+  }, [uid]);
+
   const handleSendMedia = async (media: PreparedWebMedia, replyTo?: ReplyReference) => {
     if (!uid) return;
     const now = Date.now();
@@ -950,13 +1167,21 @@ export const App: React.FC = () => {
         ...(replyTo ? { rt: replyTo } : {}),
       });
 
+      const historyOk = await writeSingleHistoryDoc(localMsg, JSON.stringify({
+        t: media.type,
+        fn: media.fileName,
+        mt: media.mimeType,
+        sz: media.sizeBytes,
+        dur: media.durationMs,
+        ...(replyTo ? { rt: replyTo } : {}),
+      }));
       const result = await dispatchRelayPayload(logicalId, media.type, payloadJson, now, expiresAt, objectPath);
       const finalMsg: StoredMessage = {
         ...localMsg,
-        status: result.ok ? 'SENT' : 'PENDING',
+        status: result.ok || historyOk ? 'SENT' : 'PENDING',
         uploadProgress: 1,
       };
-      if (!result.ok && result.reason) reportSendError(result.reason);
+      if (!result.ok && !historyOk && result.reason) reportSendError(result.reason);
       await putMessage(finalMsg);
       setMessages((prev) => prev.map((m) => (m.id === logicalId && m.status !== 'DELIVERED' && m.status !== 'SEEN' && m.status !== 'DELETED' ? finalMsg : m)));
     } catch {
@@ -1010,8 +1235,9 @@ export const App: React.FC = () => {
         body: text,
         ...(replyTo ? { rt: replyTo } : {}),
       });
+      const historyOk = await writeSingleHistoryDoc(msg, payloadJson);
       const result = await dispatchRelayPayload(logicalId, 'TEXT', payloadJson, now, expiresAt);
-      if (result.ok) {
+      if (result.ok || historyOk) {
         const sentMsg: StoredMessage = { ...msg, status: 'SENT' };
         await putMessage(sentMsg);
         setMessages((prev) =>
@@ -1149,6 +1375,22 @@ export const App: React.FC = () => {
     );
     const pUid = uid ? partnerUidFor(uid) : null;
     if (!uid || !db || !pUid) return;
+    if (historyKey) {
+      void encryptHistoryPayload('{}', id, historyKey)
+        .then((ct) =>
+          setDoc(doc(db!, 'history', id), {
+            id,
+            senderUid: uid,
+            type: 'TEXT',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            isDeleted: true,
+            ciphertext: ct,
+          })
+        )
+        .then(() => recordFirestoreWrites(1))
+        .catch(() => undefined);
+    }
     await deleteDoc(doc(db, 'relay', `${id}_a`)).catch(() => undefined);
     await deleteDoc(doc(db, 'relay', `${id}_w`)).catch(() => undefined);
     await deleteDoc(doc(db, 'relay', `${id}_self_a`)).catch(() => undefined);
@@ -1561,6 +1803,57 @@ export const App: React.FC = () => {
         checkingDiagnostics={checkingDiagnostics}
         onRunDiagnostics={runSyncDiagnostics}
         onCleanOldDevices={cleanOldWebDevices}
+        historySyncEnabled={Boolean(historyKey)}
+        onEnableHistorySync={async (pass) => {
+          try {
+            await enableHistorySyncWithPassphrase(pass);
+          } catch (e) {
+            showStatus(e instanceof Error ? e.message : 'Failed to enable Cloud Sync.', true);
+            throw e;
+          }
+        }}
+        onDisableHistorySync={() => {
+          clearHistoryKey();
+          setHistoryKey(null);
+          showStatus('Cloud History Sync disabled on this browser (local chats kept).');
+        }}
+        onUploadLocalToHistory={async (onProgress) => {
+          try {
+            const all = await getAllMessages();
+            const count = await uploadMessagesToHistoryBatch(all, onProgress);
+            showStatus(`Uploaded ${count} encrypted message(s) to Firestore Cloud Sync!`);
+          } catch (e) {
+            showStatus(e instanceof Error ? e.message : 'Cloud upload failed.', true);
+          }
+        }}
+        onParseInstagramFiles={parseInstagramExportFiles}
+        onImportInstagramBundle={async (bundle, myIgName, onProgress) => {
+          const pUid = partnerUidFor(uid);
+          if (!pUid) {
+            showStatus('Partner UID not configured.', true);
+            return;
+          }
+          try {
+            const converted = convertInstagramBundleToMessages(bundle, myIgName, uid, pUid);
+            await putMessages(converted);
+            const all = await getAllMessages();
+            setMessages(all);
+            if (historyKey) {
+              const count = await uploadMessagesToHistoryBatch(converted, onProgress);
+              showStatus(`Imported ${converted.length} Instagram message(s) & synced ${count} to Firestore!`);
+            } else {
+              showStatus(`Imported ${converted.length} Instagram message(s) locally! Enable Cloud History Sync to sync across all devices.`);
+            }
+          } catch (e) {
+            showStatus(e instanceof Error ? e.message : 'Instagram import failed.', true);
+          }
+        }}
+        onWipeLocalChats={async () => {
+          await clearAllMessages().catch(() => undefined);
+          resetLastHistorySyncMs();
+          setMessages([]);
+          showStatus('Local browser chat cache wiped.');
+        }}
         onClose={() => {
           setSettingsOpen(false);
           setStatusMessage(null);
@@ -1670,7 +1963,7 @@ export const App: React.FC = () => {
             await setPresence(uid, false, false);
             await firebaseSignOut(auth).catch(() => undefined);
           }
-          await clearAllMessages().catch(() => undefined);
+          // Quick Fix: clear in-memory view only; keep encrypted local history intact across re-login!
           setIsDemoMode(false);
           clearSensitiveSessionState();
         }}

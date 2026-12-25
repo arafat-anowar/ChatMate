@@ -17,6 +17,7 @@ import {
   User,
 } from 'lucide-react';
 import { BackupMetadata, MyProfile, SyncDiagnostics } from '../types';
+import { ParsedInstagramBundle } from '../lib/instagramImport';
 import { WebSecuritySettings } from '../lib/security';
 import { ProfilePhotoCropModal } from './ProfilePhotoCropModal';
 
@@ -30,6 +31,17 @@ interface SettingsModalProps {
   checkingDiagnostics: boolean;
   onRunDiagnostics: () => Promise<void>;
   onCleanOldDevices: () => Promise<void>;
+  historySyncEnabled: boolean;
+  onEnableHistorySync: (passphrase: string) => Promise<void>;
+  onDisableHistorySync: () => void;
+  onUploadLocalToHistory: (onProgress: (done: number, total: number) => void) => Promise<void>;
+  onParseInstagramFiles: (files: FileList | File[]) => Promise<ParsedInstagramBundle>;
+  onImportInstagramBundle: (
+    bundle: ParsedInstagramBundle,
+    myIgName: string,
+    onProgress: (done: number, total: number) => void
+  ) => Promise<void>;
+  onWipeLocalChats: () => Promise<void>;
   onClose: () => void;
   onSavePhoto: (base64Jpeg: string) => Promise<void>;
   onRemovePhoto: () => Promise<void>;
@@ -56,6 +68,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   checkingDiagnostics,
   onRunDiagnostics,
   onCleanOldDevices,
+  historySyncEnabled,
+  onEnableHistorySync,
+  onDisableHistorySync,
+  onUploadLocalToHistory,
+  onParseInstagramFiles,
+  onImportInstagramBundle,
+  onWipeLocalChats,
   onClose,
   onSavePhoto,
   onRemovePhoto,
@@ -89,6 +108,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showRestore, setShowRestore] = useState(false);
   const [restorePwd, setRestorePwd] = useState('');
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
+  const [syncPassInput, setSyncPassInput] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<string | null>(null);
+  const [igBundle, setIgBundle] = useState<ParsedInstagramBundle | null>(null);
+  const [igMyName, setIgMyName] = useState('');
+  const [igError, setIgError] = useState<string | null>(null);
+  const igFolderRef = useRef<HTMLInputElement>(null);
+  const igFilesRef = useRef<HTMLInputElement>(null);
 
   const cardStyle: React.CSSProperties = {
     background: 'var(--surface)',
@@ -656,6 +683,184 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {showBackupSection && (
             <>
+              {sectionLabel('CLOUD HISTORY SYNC (OPTION B · E2EE FIRESTORE)')}
+              <div style={{ ...cardStyle, padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text)' }}>
+                    {historySyncEnabled ? '🟢 Cloud Sync Active' : '⚪ Cloud Sync Off'}
+                  </span>
+                  {historySyncEnabled && (
+                    <button
+                      type="button"
+                      onClick={onDisableHistorySync}
+                      style={{ fontSize: '12px', color: 'var(--hint)' }}
+                    >
+                      Disable
+                    </button>
+                  )}
+                </div>
+                <div style={{ fontSize: '12px', lineHeight: '17px', color: 'var(--hint)' }}>
+                  Every text message is encrypted with your shared Sync Passphrase (AES-256-GCM) and stored permanently in Firestore (<code>~10–13 lakh</code> msgs free). Same passphrase works on both Android &amp; Web.
+                </div>
+
+                {!historySyncEnabled ? (
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <input
+                      className="field-input"
+                      style={{ flex: 1, height: '40px' }}
+                      type="password"
+                      value={syncPassInput}
+                      onChange={(e) => setSyncPassInput(e.target.value)}
+                      placeholder="Shared Sync Passphrase (min 6)"
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ height: '40px', padding: '0 14px' }}
+                      disabled={syncBusy || syncPassInput.length < 6}
+                      onClick={async () => {
+                        setSyncBusy(true);
+                        try {
+                          await onEnableHistorySync(syncPassInput);
+                          setSyncPassInput('');
+                        } finally {
+                          setSyncBusy(false);
+                        }
+                      }}
+                    >
+                      {syncBusy ? '…' : 'Enable'}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ height: '40px' }}
+                    disabled={syncBusy}
+                    onClick={async () => {
+                      setSyncBusy(true);
+                      setSyncProgress('Preparing upload…');
+                      try {
+                        await onUploadLocalToHistory((done, total) =>
+                          setSyncProgress(`Syncing ${done} / ${total}…`)
+                        );
+                      } finally {
+                        setSyncBusy(false);
+                        setSyncProgress(null);
+                      }
+                    }}
+                  >
+                    <CloudUpload size={15} /> {syncProgress || 'Upload all local messages to Cloud'}
+                  </button>
+                )}
+              </div>
+
+              {sectionLabel('IMPORT INSTAGRAM BACKUP FOLDER')}
+              <div style={{ ...cardStyle, padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ fontSize: '12px', lineHeight: '17px', color: 'var(--hint)' }}>
+                  Select your Instagram export chat folder (contains <code>message_1.json</code>, etc.). Bangla text &amp; emojis are auto-decoded. When Cloud Sync is enabled, imported messages upload straight to Firestore in encrypted batches.
+                </div>
+                <input
+                  ref={igFolderRef}
+                  type="file"
+                  multiple
+                  {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    if (!e.target.files?.length) return;
+                    setIgError(null);
+                    try {
+                      const b = await onParseInstagramFiles(e.target.files);
+                      setIgBundle(b);
+                      setIgMyName(b.participants[0] || '');
+                    } catch (err) {
+                      setIgError(err instanceof Error ? err.message : 'Could not read folder.');
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <input
+                  ref={igFilesRef}
+                  type="file"
+                  multiple
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    if (!e.target.files?.length) return;
+                    setIgError(null);
+                    try {
+                      const b = await onParseInstagramFiles(e.target.files);
+                      setIgBundle(b);
+                      setIgMyName(b.participants[0] || '');
+                    } catch (err) {
+                      setIgError(err instanceof Error ? err.message : 'Could not read files.');
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ flex: 1, height: '40px' }}
+                    onClick={() => igFolderRef.current?.click()}
+                  >
+                    Select folder
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ flex: 1, height: '40px' }}
+                    onClick={() => igFilesRef.current?.click()}
+                  >
+                    Select JSON files
+                  </button>
+                </div>
+                {igError && (
+                  <div style={{ fontSize: '12px', color: 'var(--danger)' }}>{igError}</div>
+                )}
+                {igBundle && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
+                    <div style={{ fontSize: '12.5px', color: 'var(--text)' }}>
+                      Found <strong>{igBundle.rawMessages.length}</strong> messages. Which participant is <strong>you</strong>?
+                    </div>
+                    <select
+                      className="field-input"
+                      style={{ height: '40px' }}
+                      value={igMyName}
+                      onChange={(e) => setIgMyName(e.target.value)}
+                    >
+                      {igBundle.participants.map((p) => (
+                        <option key={p} value={p} style={{ background: '#121216', color: '#fff' }}>
+                          {p}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ height: '40px' }}
+                      disabled={syncBusy}
+                      onClick={async () => {
+                        setSyncBusy(true);
+                        setSyncProgress('Importing…');
+                        try {
+                          await onImportInstagramBundle(igBundle, igMyName, (done, total) =>
+                            setSyncProgress(`Uploading ${done} / ${total}…`)
+                          );
+                          setIgBundle(null);
+                        } finally {
+                          setSyncBusy(false);
+                          setSyncProgress(null);
+                        }
+                      }}
+                    >
+                      {syncProgress || (historySyncEnabled ? 'Import & Sync to Firestore' : 'Import locally')}
+                    </button>
+                  </div>
+                )}
+              </div>
+
               {sectionLabel('ENCRYPTED BACKUP (.CMBAK · ANDROID COMPATIBLE)')}
               <div style={{ ...cardStyle, padding: '18px 16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
                 <div style={{ fontSize: '13.5px', fontWeight: 500, color: 'var(--text)' }}>
@@ -761,6 +966,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <LogOut size={19} color="#ff5c5c" />
                   <div style={{ flex: 1, color: 'var(--danger)', fontSize: '14.5px', fontWeight: 500 }}>
                     Sign out
+                  </div>
+                </button>
+                {divider}
+                <button
+                  type="button"
+                  className="settings-row"
+                  onClick={() => {
+                    if (window.confirm('Wipe local browser chat cache? Cloud-synced messages will stay safe in Firestore.')) {
+                      void onWipeLocalChats();
+                    }
+                  }}
+                >
+                  <Trash2 size={18} color="#8f8f9b" />
+                  <div style={{ flex: 1, color: 'var(--hint)', fontSize: '13.5px' }}>
+                    Wipe local browser chat cache
                   </div>
                 </button>
               </div>
