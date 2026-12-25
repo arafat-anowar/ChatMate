@@ -67,11 +67,13 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SentimentSatisfiedAlt
+import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Image
@@ -122,6 +124,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.core.content.FileProvider
@@ -200,6 +204,34 @@ fun ChatScreen(
         } else {
             reactions[msgId] = emoji
             reactionPrefs.edit().putString(msgId, emoji).apply()
+        }
+    }
+
+    // Persisted pinned message (Instagram-style single pin bar at top)
+    val pinPrefs = remember(context) {
+        context.getSharedPreferences("chatmate_pins", android.content.Context.MODE_PRIVATE)
+    }
+    var pinnedMessageId by remember { mutableStateOf(pinPrefs.getString("pinned_id", null)) }
+    var pinnedPreview by remember { mutableStateOf(pinPrefs.getString("pinned_preview", null)) }
+    val togglePin: (ChatMessage) -> Unit = { msg ->
+        if (pinnedMessageId == msg.id) {
+            pinnedMessageId = null
+            pinnedPreview = null
+            pinPrefs.edit().clear().apply()
+        } else {
+            val preview = when (msg.type) {
+                MessageType.TEXT -> msg.text.ifBlank { "Message" }
+                MessageType.PHOTO -> "Photo"
+                MessageType.VIDEO -> "Video"
+                MessageType.VOICE -> "Voice message"
+                MessageType.FILE -> msg.fileName ?: "File"
+            }
+            pinnedMessageId = msg.id
+            pinnedPreview = preview
+            pinPrefs.edit()
+                .putString("pinned_id", msg.id)
+                .putString("pinned_preview", preview)
+                .apply()
         }
     }
 
@@ -503,6 +535,73 @@ fun ChatScreen(
             }
         }
 
+        // Pinned message bar (Instagram DM style)
+        if (!pinnedMessageId.isNullOrBlank() && !pinnedPreview.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF1A1C22))
+                    .clickable {
+                        val targetId = pinnedMessageId ?: return@clickable
+                        val targetIdx = (0 until messages.itemCount).firstOrNull {
+                            messages.peek(it)?.id == targetId
+                        }
+                        if (targetIdx != null) {
+                            coroutineScope.launch {
+                                val scrollIdx = targetIdx + if (partnerPresence.typing) 1 else 0
+                                listState.animateScrollToItem(scrollIdx)
+                                highlightedMessageId = targetId
+                                delay(1100L)
+                                if (highlightedMessageId == targetId) highlightedMessageId = null
+                            }
+                        }
+                    }
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.PushPin,
+                    contentDescription = "Pinned",
+                    tint = ChatMateColors.Accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "PINNED MESSAGE",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.6.sp
+                        ),
+                        color = ChatMateColors.Accent
+                    )
+                    Text(
+                        text = pinnedPreview.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ChatMateColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        pinnedMessageId = null
+                        pinnedPreview = null
+                        pinPrefs.edit().clear().apply()
+                    },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Unpin",
+                        tint = ChatMateColors.TextHint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+
         // Messages list (reverseLayout = true: newest at bottom; scrolling up loads older pages of 30)
         Box(
             modifier = Modifier
@@ -614,23 +713,23 @@ fun ChatScreen(
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(vertical = 10.dp),
+                                            .padding(vertical = 12.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
                                             text = formatDateSeparator(msg.timestamp),
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                            color = ChatMateColors.TextHint,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.05f))
-                                                .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(999.dp))
-                                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                letterSpacing = 0.5.sp
+                                            ),
+                                            color = Color(0xFF8E929B)
                                         )
                                     }
                                 }
                                 MessageBubbleRow(
                                     message = msg,
+                                    partnerPhotoBase64 = partnerPresence.photoBase64,
                                     sameAsOlder = sameAsOlder,
                                     sameAsNewer = sameAsNewer,
                                     reaction = reactions[msg.id],
@@ -832,104 +931,215 @@ fun ChatScreen(
         }
     }
 
-    // Instagram-style Message action dialog (Quick Reactions + Reply / Copy / Delete for both)
+    // Instagram DM fullscreen dark overlay with floating reaction pill + vertical menu card
     actionCandidate?.let { candidate ->
-        val quickReactions = remember { listOf("❤️", "😂", "😮", "😢", "🙏", "👍") }
-        AlertDialog(
+        val primaryReactions = remember { listOf("❤️", "😂", "😮", "😢", "😡", "👍") }
+        val extraReactions = remember { listOf("🔥", "😍", "🥺", "🙏", "🎉", "💯", "✨") }
+        var showMoreEmojis by remember(candidate.id) { mutableStateOf(false) }
+        val isPinned = pinnedMessageId == candidate.id
+
+        Dialog(
             onDismissRequest = { actionCandidate = null },
-            containerColor = ChatMateColors.Surface,
-            title = {
-                Row(
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .clickable(onClick = { actionCandidate = null }),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ChatMateColors.Background)
-                        .border(1.dp, ChatMateColors.BorderSubtle, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 22.dp)
+                        .clickable(enabled = false) {},
+                    horizontalAlignment = if (candidate.isMine) Alignment.End else Alignment.Start
                 ) {
-                    quickReactions.forEach { emoji ->
-                        val selected = reactions[candidate.id] == emoji
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (selected) ChatMateColors.Accent.copy(alpha = 0.28f)
-                                    else Color.Transparent
-                                )
-                                .clickable {
-                                    toggleReaction(candidate.id, emoji)
-                                    actionCandidate = null
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(text = emoji, fontSize = 20.sp)
-                        }
-                    }
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(
+                    // Floating Reaction Pill (matches Instagram screenshot)
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
+                            .clip(RoundedCornerShape(30.dp))
+                            .background(Color(0xFF26282E))
+                            .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(30.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "Tap to react",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Normal
+                            ),
+                            color = Color(0xFF9FA3AD)
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            primaryReactions.forEach { emoji ->
+                                val selected = reactions[candidate.id] == emoji
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (selected) Color.White.copy(alpha = 0.14f)
+                                            else Color.Transparent
+                                        )
+                                        .clickable {
+                                            toggleReaction(candidate.id, emoji)
+                                            actionCandidate = null
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(text = emoji, fontSize = 25.sp)
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .clickable { showMoreEmojis = !showMoreEmojis },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (showMoreEmojis) Icons.Filled.Close else Icons.Filled.Add,
+                                    contentDescription = "More reactions",
+                                    tint = Color(0xFFC9CDD6),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        if (showMoreEmojis) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                extraReactions.forEach { emoji ->
+                                    val selected = reactions[candidate.id] == emoji
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (selected) Color.White.copy(alpha = 0.14f)
+                                                else Color.Transparent
+                                            )
+                                            .clickable {
+                                                toggleReaction(candidate.id, emoji)
+                                                actionCandidate = null
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(text = emoji, fontSize = 22.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Floating Vertical Context Menu Card (matches Instagram screenshot)
+                    Column(
+                        modifier = Modifier
+                            .width(232.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(Color(0xFF26282E))
+                            .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(22.dp))
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = formatDateSeparator(candidate.timestamp),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                letterSpacing = 0.5.sp
+                            ),
+                            color = Color(0xFF9FA3AD),
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                        )
+
+                        InstagramMenuItem(
+                            icon = Icons.AutoMirrored.Filled.Reply,
+                            label = "Reply",
+                            onClick = {
                                 onReplyToMessage(candidate)
                                 actionCandidate = null
                             }
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = null, tint = ChatMateColors.Accent, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text("Reply", color = ChatMateColors.TextPrimary, style = MaterialTheme.typography.bodyLarge)
-                    }
-                    if (candidate.type == MessageType.TEXT && candidate.text.isNotBlank()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
+                        )
+
+                        if (candidate.type == MessageType.TEXT && candidate.text.isNotBlank()) {
+                            InstagramMenuItem(
+                                icon = Icons.Filled.ContentCopy,
+                                label = "Copy",
+                                onClick = {
                                     clipboard.setText(AnnotatedString(candidate.text))
                                     Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                     actionCandidate = null
                                 }
-                                .padding(horizontal = 12.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = null, tint = ChatMateColors.TextPrimary, modifier = Modifier.size(19.dp))
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text("Copy text", color = ChatMateColors.TextPrimary, style = MaterialTheme.typography.bodyLarge)
+                            )
                         }
-                    }
-                    if (candidate.isMine) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    deleteCandidate = candidate
-                                    actionCandidate = null
+
+                        InstagramMenuItem(
+                            icon = Icons.Filled.PushPin,
+                            label = if (isPinned) "Unpin" else "Pin",
+                            onClick = {
+                                togglePin(candidate)
+                                actionCandidate = null
+                            }
+                        )
+
+                        if (candidate.isMine) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        deleteCandidate = candidate
+                                        actionCandidate = null
+                                    }
+                                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .border(1.6.dp, Color(0xFFFF5C6C), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Undo,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFF5C6C),
+                                        modifier = Modifier.size(14.dp)
+                                    )
                                 }
-                                .padding(horizontal = 12.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Filled.Delete, contentDescription = null, tint = ChatMateColors.Danger, modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text("Delete for both", color = ChatMateColors.Danger, style = MaterialTheme.typography.bodyLarge)
+                                Spacer(modifier = Modifier.width(16.dp))
+                                Text(
+                                    text = "Unsend",
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontSize = 15.5.sp,
+                                        fontWeight = FontWeight.Normal
+                                    ),
+                                    color = Color(0xFFFF5C6C)
+                                )
+                            }
                         }
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { actionCandidate = null }) {
-                    Text("Close", color = ChatMateColors.TextHint)
                 }
             }
-        )
+        }
     }
 
     // Delete for both confirmation dialog
@@ -1068,6 +1278,7 @@ fun ChatScreen(
 @Composable
 private fun MessageBubbleRow(
     message: ChatMessage,
+    partnerPhotoBase64: String?,
     sameAsOlder: Boolean,
     sameAsNewer: Boolean,
     reaction: String?,
@@ -1205,8 +1416,47 @@ private fun MessageBubbleRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .offset { IntOffset(offsetX.value.roundToInt(), 0) },
-            horizontalArrangement = arrangement
+            horizontalArrangement = arrangement,
+            verticalAlignment = Alignment.Bottom
         ) {
+            if (!message.isMine) {
+                if (!sameAsNewer) {
+                    val miniAvatar = remember(partnerPhotoBase64) {
+                        partnerPhotoBase64?.let { b64 ->
+                            runCatching {
+                                val bytes = Base64.decode(b64, Base64.NO_WRAP)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            }.getOrNull()
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 8.dp, bottom = 18.dp)
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF2B2D35)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (miniAvatar != null) {
+                            Image(
+                                bitmap = miniAvatar,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.FavoriteBorder,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(34.dp))
+                }
+            }
             Column(horizontalAlignment = if (message.isMine) Alignment.End else Alignment.Start) {
                 // Quoted reply preview inside bubble (tap to jump to original message)
                 message.replyTo?.let { replyRef ->
@@ -1809,19 +2059,18 @@ private fun ChatInputPill(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
             .clip(RoundedCornerShape(30.dp))
-            .background(ChatMateColors.Surface)
-            .border(1.dp, ChatMateColors.Border, RoundedCornerShape(30.dp))
+            .background(Color(0xFF222429))
             .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Camera button (accent circle, 44dp touch target)
+        // Camera button (Instagram-style blue/accent circle on the left)
         Box(
             modifier = Modifier
-                .size(44.dp)
+                .size(42.dp)
                 .clip(CircleShape)
-                .background(ChatMateColors.Accent)
+                .background(Color(0xFF4A5DF9))
                 .clickable(onClick = onCameraClick),
             contentAlignment = Alignment.Center
         ) {
@@ -1829,18 +2078,11 @@ private fun ChatInputPill(
                 imageVector = Icons.Filled.CameraAlt,
                 contentDescription = "Camera",
                 tint = ChatMateColors.TextPrimary,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-
-        IconButton(onClick = onToggleEmoji, modifier = Modifier.size(38.dp)) {
-            Icon(
-                imageVector = Icons.Filled.SentimentSatisfiedAlt,
-                contentDescription = "Emoji",
-                tint = if (emojiOpen) ChatMateColors.Accent else ChatMateColors.TextHint,
                 modifier = Modifier.size(21.dp)
             )
         }
+
+        Spacer(modifier = Modifier.width(10.dp))
 
         Box(
             modifier = Modifier.weight(1f),
@@ -1848,16 +2090,16 @@ private fun ChatInputPill(
         ) {
             if (draft.isEmpty()) {
                 Text(
-                    text = stringResource(R.string.message_placeholder),
+                    text = "Message...",
                     style = MaterialTheme.typography.bodyLarge,
-                    color = ChatMateColors.TextHint
+                    color = Color(0xFF9FA3AD)
                 )
             }
             BasicTextField(
                 value = draft,
                 onValueChange = onDraftChanged,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = ChatMateColors.TextPrimary),
-                cursorBrush = SolidColor(ChatMateColors.Accent),
+                cursorBrush = SolidColor(Color(0xFF4A5DF9)),
                 maxLines = 4,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -1866,45 +2108,63 @@ private fun ChatInputPill(
         if (draft.isNotBlank()) {
             Box(
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(ChatMateColors.Accent)
-                    .clickable(onClick = onSendClick),
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xFF4A5DF9))
+                    .clickable(onClick = onSendClick)
+                    .padding(horizontal = 16.dp, vertical = 9.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Send,
-                    contentDescription = "Send",
-                    tint = ChatMateColors.TextPrimary,
-                    modifier = Modifier.size(20.dp)
+                Text(
+                    text = "Send",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White
                 )
             }
         } else {
-            IconButton(onClick = onMicClick, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = onMicClick, modifier = Modifier.size(36.dp)) {
                 Icon(
                     imageVector = Icons.Filled.Mic,
                     contentDescription = "Record voice",
-                    tint = ChatMateColors.TextPrimary,
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            IconButton(onClick = onGalleryClick, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = Icons.Outlined.Image,
+                    contentDescription = "Gallery",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            IconButton(onClick = onToggleEmoji, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    imageVector = Icons.Filled.SentimentSatisfiedAlt,
+                    contentDescription = "Emoji",
+                    tint = if (emojiOpen) Color(0xFF4A5DF9) else Color.White,
                     modifier = Modifier.size(22.dp)
                 )
             }
             Box {
-                IconButton(onClick = onToggleAttachMenu, modifier = Modifier.size(40.dp)) {
+                IconButton(onClick = onToggleAttachMenu, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Filled.Add,
                         contentDescription = "Attach",
-                        tint = if (attachMenuOpen) ChatMateColors.Accent else ChatMateColors.TextPrimary,
-                        modifier = Modifier.size(24.dp)
+                        tint = if (attachMenuOpen) Color(0xFF4A5DF9) else Color.White,
+                        modifier = Modifier
+                            .size(23.dp)
+                            .border(1.6.dp, if (attachMenuOpen) Color(0xFF4A5DF9) else Color.White, CircleShape)
+                            .padding(2.dp)
                     )
                 }
                 DropdownMenu(
                     expanded = attachMenuOpen,
                     onDismissRequest = onDismissAttachMenu,
-                    modifier = Modifier.background(ChatMateColors.Surface)
+                    modifier = Modifier.background(Color(0xFF26282E))
                 ) {
                     DropdownMenuItem(
                         text = { Text("Photo / Video", color = ChatMateColors.TextPrimary) },
-                        leadingIcon = { Icon(Icons.Outlined.Image, contentDescription = null, tint = ChatMateColors.Accent) },
+                        leadingIcon = { Icon(Icons.Outlined.Image, contentDescription = null, tint = Color(0xFF4A5DF9)) },
                         onClick = onGalleryClick
                     )
                     DropdownMenuItem(
@@ -1977,8 +2237,39 @@ private fun RecordingInputBar(
     }
 }
 
+@Composable
+private fun InstagramMenuItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(modifier = Modifier.width(16.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge.copy(
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Normal
+            ),
+            color = Color.White
+        )
+    }
+}
+
 private fun formatTime(millis: Long): String {
-    val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    val fmt = SimpleDateFormat("h:mm a", Locale.getDefault())
     return fmt.format(Date(millis))
 }
 
@@ -1988,11 +2279,13 @@ private fun formatDateSeparator(millis: Long): String {
     return when {
         now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR) ->
-            "Today ${formatTime(millis)}"
+            "TODAY ${formatTime(millis)}".uppercase(Locale.getDefault())
         now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) - target.get(Calendar.DAY_OF_YEAR) == 1 ->
-            "Yesterday ${formatTime(millis)}"
-        else -> SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(millis))
+            "YESTERDAY ${formatTime(millis)}".uppercase(Locale.getDefault())
+        else -> SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
+            .format(Date(millis))
+            .uppercase(Locale.getDefault())
     }
 }
 
